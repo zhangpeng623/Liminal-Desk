@@ -1,0 +1,34 @@
+id: liminal_desk
+name: Liminal Desk
+version: 0.6.2
+author: Liminal
+desc: Desktop chat, notes and proactive reminders
+files:
+  - main.py
+  - chat.py
+  - chatlog.py
+  - asr.py
+  - asr_worker.py
+  - weather.py
+  - china_cities.py
+  - china_cities.json
+  - location.py
+  - activity.py
+  - bridge.py
+  - core.py
+  - memo.py
+  - calendar_sync.py
+  - speech.py
+  - reminders.py
+  - wake.py
+  - wake_worker.py
+  - voice_runtime/__init__.py
+  - voice_runtime/control.py
+  - voice_runtime/realtime.py
+  - voice_runtime/harness.py
+  - voice_runtime/mixer.py
+  - voice_runtime/audio_service.py
+  - tap.wav
+  - smoke.py
+  - install.py
+  - update_remote.py
