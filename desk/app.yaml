@@ -1,6 +1,6 @@
 id: liminal_desk
 name: Liminal Desk
-version: 0.8.2
+version: 0.8.3
 author: Liminal
 desc: Desktop chat, notes and proactive reminders
 files:
@@ -27,6 +27,7 @@ files:
   - wake.py
   - wake_worker.py
   - voice_runtime/__init__.py
+  - voice_runtime/transcribe.py
   - voice_runtime/control.py
   - voice_runtime/realtime.py
   - voice_runtime/harness.py

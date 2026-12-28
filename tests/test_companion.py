@@ -58,13 +58,25 @@ class CompanionTest(unittest.TestCase):
         self.assertEqual(self.ui.page, 1)
         self.assertFalse((self.directory / 'chat_sessions.json').exists())
 
+    def test_cloud_dictation_requires_confirmation(self):
+        ui = self.ui
+        ui.tap(211, 396, 10)
+        ui.tap(350, 357, 11)
+        self.assertFalse(ui.chat.dictation.enabled)
+        ui.tap(350, 357, 12)
+        self.assertTrue(ui.chat.dictation.enabled)
+        self.assertFalse(privacy.read(self.directory)['stats_enabled'])
+        ui.tap(350, 357, 13)
+        ui.tap(350, 357, 14)
+        self.assertFalse(ui.chat.dictation.enabled)
+
     def test_prefs_opt_in_and_disable_invalidate_live_stats(self):
         ui = self.ui
         ui.tap(211, 396, 10)
         self.assertEqual(ui.page, DAILY_PAGE)
-        ui.tap(290, 357, 11)
+        ui.tap(125, 357, 11)
         self.assertFalse(privacy.read(self.directory)['stats_enabled'])
-        ui.tap(290, 357, 12)
+        ui.tap(125, 357, 12)
         self.assertTrue(privacy.read(self.directory)['stats_enabled'])
         ui.enabled = ui.camera_ready = ui.tracker.present = True
         ui.pose.update = Mock(return_value=True)

@@ -31,7 +31,8 @@ TOOLS = [dict(type='function', function=dict(name=name, description=desc,
 SYSTEM = ('你叫艾米，是中文办公助手。日常问题简洁直接回答。仅在用户本条消息明确要求时调用一个工具，'
           '提醒、提示、到点叫我、别让我忘了等都是设置提醒。用add_memo，按原文提取task和when，不管语序。'
           '如“明天早上8点提示我做早餐”应调用add_memo，task为做早餐，when为明天早上8点。'
-          '只有闹钟或叫醒才用set_alarm。其他工具参数为空对象。缺少信息先追问。禁止声称已经执行操作或访问了用户记录。'
+          '“能帮我设置明天早上八点的提醒吗”是明确请求，明天早上八点是完整时间，调用set_alarm，when填明天早上八点。'
+          '只给时间的定时提醒、闹钟或叫醒用set_alarm。添加备忘录无需时间。其他工具参数为空对象。缺少信息先追问。禁止声称已经执行操作或访问了用户记录。'
           '不能控制电脑、操作文件、删除数据。没有实时天气接口，询问天气时不要编造实况。')
 
 
@@ -90,6 +91,8 @@ def reminder(name, args, text, request):
     # The model can extract in either order. Only the actual utterance supplies
     # the clock and date, so a fabricated timestamp cannot schedule a task.
     raw = text.strip(assistant._TRIM)
+    if re.fullmatch(r'(?:请)?(?:帮我|给我)?(?:添加|新建|新增)(?:一条|一个|条|个)?(?:备忘录|待办)', raw):
+        return assistant._reply('想记下什么？可以直接说“帮我记一下取快递”。')
     cue = _CUE.search(raw)
     if not cue and not re.search(r'记下|记一下|记住|记一条|记录|备忘|待办|加个提醒|定个闹|提个醒|敲我|喊一声|叫一下我|帮我记|记到|记进',raw):
         return assistant._reply('你想把这件事记到备忘录里吗？')
@@ -100,6 +103,9 @@ def reminder(name, args, text, request):
     durations = list(assistant._DURATION.finditer(raw))
     if len(clocks)+len(durations)>1 or len(dates)>1 or (dates and durations):
         return assistant._reply('我看到了多个时间。你希望按哪个时间提醒？')
+    explicit = assistant.explicit_add(raw)
+    if explicit and (explicit[0] == '定时提醒' or not args.get('task')):
+        return assistant.save_task(request, *explicit, False)
     when = None
     rest = raw
     if clocks:
@@ -223,12 +229,20 @@ class MiniCPM:
                 return local_tool(name,args,text,request)
             if re.search(r'已(?:经)?(?:为你|帮你|给你)?(?:成功)?(?:设置|设好|添加|记下|保存|写入|完成|删除|记录|创建|标记)|<tool_call>',content):
                 raise ModelError('未收到可验证的工具调用，本次未执行。请再说一次。')
-            else:
-                if not re.search(r'备忘|待办|闹钟|提醒|记一下|记下|补记|总结|日报',text):
-                    self.recent[thread] = messages[1:][-5:] + [dict(role='assistant',content=content)]
-                    self.recent.move_to_end(thread)
-                    if len(self.recent) > 16:
-                        self.recent.popitem(last=False)
-                return assistant._reply(content)
+            # The model may reply with prose instead of invoking a tool.
+            # Recover only explicit, complete creates from this turn, never history.
+            if not (_NEGATIVE.search(text) or _NOT_REQUEST.search(text)):
+                try:
+                    explicit = assistant.explicit_add(text)
+                    if explicit:
+                        return assistant.save_task(request, *explicit, False)
+                except ValueError as exc:
+                    return assistant._reply(str(exc))
+            if not re.search(r'备忘|待办|闹钟|提醒|记一下|记下|补记|总结|日报',text):
+                self.recent[thread] = messages[1:][-5:] + [dict(role='assistant',content=content)]
+                self.recent.move_to_end(thread)
+                if len(self.recent) > 16:
+                    self.recent.popitem(last=False)
+            return assistant._reply(content)
         except ModelError as exc:
             return assistant._reply(str(exc))

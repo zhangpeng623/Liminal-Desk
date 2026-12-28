@@ -63,6 +63,8 @@ test('演示窗口支持聊天、备忘录、总结和隐私遮挡',async()=>{
     await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(780,540))
     await ask('设置明天8点闹钟',/不会响铃/)
     await screenshot('amy-small')
+    await ask('能帮我设置明天早上八点的提醒吗',/08:00/)
+    await page.locator('.answer').last().getByText('定时提醒').waitFor()
     await button('设置明天8点闹钟 的选项').click()
     await button('重命名').click()
     await page.getByLabel('会话名称').fill('早起提醒')

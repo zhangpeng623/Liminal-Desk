@@ -10,7 +10,7 @@ except ImportError:
     from memo import _locked
 
 
-DEFAULTS = dict(stats_enabled=False)
+DEFAULTS = dict(stats_enabled=False, cloud_asr=False)
 
 
 def read(directory):

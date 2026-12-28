@@ -33,7 +33,7 @@ cpSync(runtime, stage, {recursive: true, filter: src => src !== join(runtime, 'r
 renameSync(join(stage, 'electron.exe'), join(stage, 'Amy.exe'))
 execFileSync(join(root, '.venv/Scripts/python.exe'), [
   join(desktop, 'scripts/embed_icon.py'),
-  join(stage, 'Amy.exe'), join(desktop, 'dist/amy.ico'),
+  join(stage, 'Amy.exe'), join(desktop, 'dist/amy.ico'), pkg.version,
 ], { cwd: root, windowsHide: true, env: existsSync(join(deps, 'PyInstaller')) ? {...process.env, PYTHONPATH: deps} : process.env })
 cpSync(join(build, 'bin/AmyBackend'), resources, {recursive: true})
 mkdirSync(join(app, 'electron'), {recursive: true})

@@ -45,6 +45,45 @@ def _appointment(text):
     return None, text
 
 
+def explicit_add(text):
+    """Extract a complete, single create request without relying on model arguments."""
+    raw = text.strip(_TRIM)
+    if re.search(r'不要|不用|不必|别再|取消|删除|假如|如果|怎么|如何|是否|或者|还是|过了吗|了吗|'
+                 r'每天|每周|工作日|左右|大概|差不多|提前|改成|改到|延后|有没有|有啥|哪些|'
+                 r'什么意思|能不能不|是不是|几点|什么时候|什么时间|提醒功能|功能吗|能用吗|支持吗|[；;\n]', raw):
+        return
+    raw = re.sub(r'^(?:你好[，, ]*)?(?:艾米[，, ]*)?(?:麻烦你?|请你?)?'
+                 r'(?:(?:你)?(?:能不能|可不可以|可以|能否|能)(?=帮我|给我|替我))?'
+                 r'(?:帮我|给我|替我)?\s*', '', raw)
+    raw = re.sub(r'(?:可以吗|好吗|吗|吧|嘛)$', '', raw).strip(_TRIM)
+    if len(list(memo._TIME.finditer(raw))) + len(list(_DURATION.finditer(raw))) > 1 or len(DATE_WORD.findall(raw)) > 1:
+        return
+    set_match = re.match(r'^(?:设置|设|定|添加|新建)(?:一个|个|一条|条)?\s*', raw)
+    add = _ADD.match(raw)
+    if add:
+        body = raw[add.end():].lstrip(_SEPARATORS)
+    else:
+        body = raw[set_match.end():] if set_match else raw
+        if not re.search(r'提醒|提示|通知|闹钟', body):
+            return
+    leading = re.match(r'^(?:提醒|提示|通知)我', body)
+    if leading:
+        body = body[leading.end():].lstrip(_SEPARATORS)
+    when, tail = _appointment(body)
+    if when and set_match and re.fullmatch(r'的?(?:一个|个|一条|条)?(?:提醒|闹钟)', tail):
+        return ('闹钟' if '闹钟' in tail else '定时提醒'), when
+    cue = re.match(r'^(?:提醒|提示|通知)我(?:一下)?[，, ]*', tail)
+    if cue:
+        tail = tail[cue.end():]
+    if not when and (leading or cue or DATE_WORD.search(body) or memo._TIME.search(body) or _DURATION.search(body)):
+        return
+    if not add and not (when and (leading or cue)):
+        return
+    if not tail or re.search(r'提醒|闹钟|备忘录|待办|帮我|设置|记一下|能不能|[？?]|^(?:的|吗|可以|一下|我)$', tail):
+        return
+    return tail, when
+
+
 def _save(request, text, adding, demo):
     when, task = _appointment(text)
     if task.startswith('提醒我'):
@@ -95,6 +134,9 @@ def chat(directory, text: str, *, demo=True) -> dict:
     text = re.sub(r'^(?:你好[，, ]*)?艾米[，, ]*', '', text.lstrip(_SEPARATORS).rstrip(_TRIM))
     text = re.sub(r'^请?\s*(?:帮我|给我|替我)?\s*', '', text)
     try:
+        explicit = explicit_add(text)
+        if explicit:
+            return save_task(request, *explicit, demo)
         if text.startswith('补记成果'):
             task = text[4:].lstrip(_SEPARATORS)
             if not task:

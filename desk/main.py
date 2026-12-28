@@ -71,7 +71,8 @@ MEMO_BACK = (304, 52, 96, 42)
 MEMO_NEWER = (404, 52, 100, 42)
 DAILY_PAGE = -1
 DAILY_OPEN = (174, 386, 172, 46)
-DAILY_STATS = (146, 334, 224, 48)
+DAILY_STATS = (20, 334, 224, 48)
+DAILY_ASR = (266, 334, 224, 48)
 MEMO_DONE = (186, 414, 148, 46)
 CAM_BTN_Y = 8
 CAM_BTN_H = 40
@@ -1014,6 +1015,9 @@ def _draw_daily(frame, ui, now, pal, label):
     active = ui.prefs['stats_enabled']
     draw_button(frame, *DAILY_STATS, '行为统计' + (' · 已开' if active else ' · 已关'),
                 'active' if active else 'normal', None, label, pal, align='center', scale=.68)
+    cloud = ui.prefs.get('cloud_asr', False)
+    draw_button(frame, *DAILY_ASR, '云端转写' + (' · 已开' if cloud else ' · 已关'),
+                'active' if cloud else 'normal', None, label, pal, align='center', scale=.68)
     notice = _notice_geometry(ui, now, 16, 488, 470)
     if notice:
         _draw_notice(frame, notice, pal, label)
@@ -1362,6 +1366,7 @@ class Desk:
         self.wake = None
         self.sessions = [new_session()]
         self.prefs = privacy.read(agenda.path.parent)
+        self.chat.dictation.enabled = self.prefs['cloud_asr']
         self.confirm_pref = None
         self.report = None
         self.next_prefs = 0
@@ -1618,6 +1623,10 @@ class Desk:
         if not prefs['stats_enabled'] and self.prefs['stats_enabled']:
             self.chat.daily.sample(False)
         self.prefs = prefs
+        if prefs['cloud_asr']:
+            self.chat.dictation.enabled = True
+        elif self.chat.dictation.enabled:
+            self.chat.dictation.disable()
 
     def toggle_preference(self, key, now):
         self.refresh_privacy()
@@ -1625,6 +1634,8 @@ class Desk:
         if not self.confirm_pref or self.confirm_pref[:2] != (key, before) or now > self.confirm_pref[2]:
             self.confirm_pref = (key, before, now + 6)
             text = '再点一次，关闭并清除统计' if before else '再点一次，记录当天在座和动作总数'
+            if key == 'cloud_asr':
+                text = '再点一次，改用本地转写' if before else '再点确认，语音重发面壁并消耗额度'
             self.alert(now, text)
             return
         self.confirm_pref = None
@@ -2029,6 +2040,8 @@ class Desk:
                 self.page = 0
             elif rect_contains(DAILY_STATS, x, y):
                 self.toggle_preference('stats_enabled', now)
+            elif rect_contains(DAILY_ASR, x, y):
+                self.toggle_preference('cloud_asr', now)
             return
         if not self.page and rect_contains(DAILY_OPEN, x, y) and now >= self.until:
             self.apply_ui_action('daily', now)

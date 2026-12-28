@@ -18,7 +18,7 @@ try:
     from bridge import ask
     from location import current as current_location, describe as describe_location, set_manual as set_manual_location
     from weather import weather
-    from voice_runtime import control, realtime, mixer
+    from voice_runtime import control, realtime, mixer, transcribe
     from voice_runtime.harness import Harness, config
 except ImportError:
     from . import daily, memo, privacy
@@ -26,7 +26,7 @@ except ImportError:
     from .bridge import ask
     from .location import current as current_location, describe as describe_location, set_manual as set_manual_location
     from .weather import weather
-    from .voice_runtime import control, realtime, mixer
+    from .voice_runtime import control, realtime, mixer, transcribe
     from .voice_runtime.harness import Harness, config
 
 VOICE = Path('/maixapp/apps/liminal_voice')
@@ -200,6 +200,7 @@ class Chat(Harness):
         self.audio_lock = threading.RLock()
         self.asr = None
         self.asr_seq = 0
+        self.dictation = transcribe.Dictation(self.runtime, self.events)
         self.ui_actions = queue.Queue()
         self.camera_enabled = False
         self.microphone_enabled = True
@@ -273,15 +274,18 @@ class Chat(Harness):
         except OSError:
             pass
 
-    def _submit_user_audio(self, chunks, turn):
+    def _submit_user_audio(self, chunks, turn, *, replied=False):
         if not chunks:
             return
+        deliver = (self.dictation.start(turn, chunks) if replied else
+                   lambda text: self.events.put(('user_text', text, turn)))
         path = None
         try:
             raw = bytearray()
             for encoded in chunks:
                 raw.extend(base64.b64decode(encoded))
             if len(raw) < int(16000 * 4 * 0.3):
+                deliver('')
                 return
             with tempfile.NamedTemporaryFile(prefix='liminal-asr-', suffix='.f32',
                                              dir=audio_directory(), delete=False) as handle:
@@ -294,7 +298,7 @@ class Chat(Harness):
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
-                self.events.put(('user_text', text, turn))
+                deliver(text)
                 command = re.sub(r'[，,。！!\s]', '', text)
                 if _NEW_SESSION.fullmatch(command):
                     with self.audio_lock:
@@ -306,6 +310,7 @@ class Chat(Harness):
             if not self.asr.request(path, completed):
                 completed('')
         except (OSError, ValueError):
+            deliver('')
             if path is not None:
                 try:
                     path.unlink()
@@ -330,7 +335,7 @@ class Chat(Harness):
                 # Leave time for the tail of the spoken confirmation to play.
                 self.new_session_deadline = time.monotonic() + (0 if self.silent else 0.9)
         if self.local_asr:
-            self._submit_user_audio(chunks, turn)
+            self._submit_user_audio(chunks, turn, replied=True)
 
     def rotate_session(self, now, force=False):
         with self.audio_lock:
@@ -351,6 +356,7 @@ class Chat(Harness):
         super().toggle()
 
     def close(self):
+        self.dictation.disable()
         super().close()
         self.reset_turn()
         self.rotate_session(0, force=True)

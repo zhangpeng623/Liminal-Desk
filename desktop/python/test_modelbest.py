@@ -38,6 +38,36 @@ class CloudTest(unittest.TestCase):
         self.assertIn('尚未连接',self.ask('设置明天8点闹钟',tool('set_alarm')))
         self.cam.request.assert_called_once()
 
+    def test_polite_time_only_reminder(self):
+        text = '能帮我设置明天早上八点的提醒吗'
+        expected = modelbest.assistant.memo.parse_time('明天8点')
+        for response in [(200, dict(content='我无法直接设置闹钟，请确认完整日期。')),
+                         tool('set_alarm'), tool('add_memo', dict(task='提醒', when='今天九点'))]:
+            self.cam.request.reset_mock()
+            self.assertIn('已写入松果 CAM', self.ask(text, response))
+            self.cam.request.assert_called_once_with('add', task='定时提醒', remind_at=expected)
+        self.s.mode = 'offline'
+        self.cam.request.reset_mock()
+        self.assertIn('尚未连接', self.ask(text, (200, dict(content='请确认日期'))))
+        self.cam.request.assert_not_called()
+
+    def test_missed_tool_only_recovers_explicit_creates(self):
+        prose = (200, dict(content='请提供日期'))
+        for text, task in [('请帮我添加一条备忘录：整理材料', '整理材料'),
+                           ('明天早上8点提醒我做早餐', '做早餐'),
+                           ('可以帮我记一下，取快递吗？', '取快递')]:
+            self.cam.request.reset_mock()
+            self.assertIn('已记入', self.ask(text, prose))
+            self.cam.request.assert_called_once()
+            self.assertEqual(self.cam.request.call_args.kwargs['task'], task)
+        self.cam.request.reset_mock()
+        for text in ['不要设置明早八点的提醒', '你能设置提醒吗', '怎么添加备忘录',
+                     '明天八点或九点提醒我开会', '明早八点左右提醒我开会',
+                     '能帮我设置明天的提醒吗', '添加备忘录', '你是什么模型']:
+            self.ask(text, prose)
+        self.ask('能帮我设置明天早上八点的提醒吗', (401, None))
+        self.cam.request.assert_not_called()
+
     def test_natural_reminders_validate_against_the_request(self):
         for text, name, task in [
             ('明天早上8点提示我做早餐','add_memo','做早餐'),

@@ -17,7 +17,7 @@ class PrivacyTests(unittest.TestCase):
         self.path = self.root / 'privacy.json'
 
     def test_read_defaults_and_malformed_settings(self):
-        defaults = dict(stats_enabled=False)
+        defaults = dict(stats_enabled=False, cloud_asr=False)
         self.assertEqual(privacy.read(self.root), defaults)
         self.assertFalse(self.path.exists())
         for malformed in ('{', 'null', '[]', '{"stats_enabled":1,"private_reminders":"false"}'):
@@ -27,7 +27,7 @@ class PrivacyTests(unittest.TestCase):
     def test_partial_updates_are_strict_and_private(self):
         directory = self.root / 'new'
         settings = privacy.update(directory, stats_enabled=True)
-        self.assertEqual(settings, dict(stats_enabled=True))
+        self.assertEqual(settings, dict(stats_enabled=True, cloud_asr=False))
         if os.name == 'posix':
             self.assertEqual((directory / 'privacy.json').stat().st_mode & 0o777, 0o600)
         for args in ({}, {'stats_enabled': 0}, {'stats_enabled': 'true'},
@@ -46,7 +46,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_legacy_private_flag_is_ignored(self):
         self.path.write_text('{"private_reminders":true,"stats_enabled":true}', 'utf8')
-        self.assertEqual(privacy.read(self.root), dict(stats_enabled=True))
+        self.assertEqual(privacy.read(self.root), dict(stats_enabled=True, cloud_asr=False))
         with self.assertRaises(ValueError):
             privacy.update(self.root, private_reminders=True)
 
