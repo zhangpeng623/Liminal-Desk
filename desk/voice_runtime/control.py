@@ -24,9 +24,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 2048:
+            if not 0 <= size <= 2048:
                 raise ValueError()
-            data = json.loads(self.rfile.read(size))
+            data = {} if size == 0 and name == "desk_read" else json.loads(self.rfile.read(size))
         except (ValueError, OSError, RecursionError):
             self.send_error(400)
             return

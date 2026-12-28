@@ -1,11 +1,27 @@
 """Manage the local speech-transcription worker process."""
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import deque
 from pathlib import Path
+
+
+def audio_directory():
+    """Prefer volatile storage for the short-lived local transcription files."""
+    return '/dev/shm' if os.access('/dev/shm', os.W_OK | os.X_OK) else tempfile.gettempdir()
+
+
+def _deliver(callbacks, text):
+    callback = callbacks.popleft() if callbacks else None
+    if callback is not None:
+        try:
+            callback(text)
+        except Exception:
+            pass
 
 FILLERS = re.compile(r'^(?:嗯|啊|呃|额|哦|诶|哎)+[\s,，。]*')
 PUNCT = re.compile(r'[\s，。！？、,.!?~～…]+')
@@ -159,6 +175,9 @@ class AsrController:
     def running(self):
         return self.proc is not None and self.proc.poll() is None
 
+    def idle(self):
+        return not getattr(self, 'callbacks', None)
+
     def start(self):
         with self.lock:
             if self.running():
@@ -187,27 +206,28 @@ class AsrController:
                     self.ready = True
                     self.status = ''
                 elif text.startswith('TEXT '):
-                    callback = callbacks.popleft() if callbacks else None
                     try:
                         value = json.loads(text[5:])
                     except ValueError:
                         value = ''
-                    if isinstance(value, str) and value.strip() and callback is not None:
-                        try:
-                            callback(value.strip())
-                        except Exception:
-                            pass
+                    _deliver(callbacks, value.strip() if isinstance(value, str) else '')
                 elif text.startswith('ERROR'):
                     self.status = '转写不可用'
         except (OSError, ValueError):
             pass
         finally:
+            # A worker that exits before producing TEXT must release the
+            # associated temporary files, even if a new worker already started.
+            while callbacks:
+                _deliver(callbacks, '')
             if self.proc is proc:
                 self.ready = False
 
     def request(self, path, callback=None):
         with self.lock:
             if not self.running() and not self.start():
+                return False
+            if len(self.callbacks) >= 4:
                 return False
             try:
                 self.callbacks.append(callback or self.callback)

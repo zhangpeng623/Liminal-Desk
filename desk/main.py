@@ -8,34 +8,48 @@ from pathlib import Path
 from types import SimpleNamespace
 
 try:
-    from chatlog import (add_message as add_session_message, load as load_chat,
-                         load_sessions, new_session, save_sessions,
+    import daily, privacy, voice_archive
+    from chatlog import (add_message as add_session_message, new_session,
                          update_user_text as update_session_text)
     from core import Agenda, Posture, feature, describe_note, DrinkDetector, CameraWatch, CupVision
     from memo import today as today_notes
     from chat import Chat, chime
     from activity import Activity
     from reminders import Settings, ReminderState, quiet, weather_alert
-    from speech import WAKE_REPLY, speak, precache, synthesize
+    from speech import WAKE_REPLY, speak, precache
     from wake import WakeController
     from weather import weather
+    from voice_runtime.realtime import LAG_ERROR
 except ImportError:
-    from .chatlog import (add_message as add_session_message, load as load_chat,
-                          load_sessions, new_session, save_sessions,
+    from . import daily, privacy, voice_archive
+    from .chatlog import (add_message as add_session_message, new_session,
                           update_user_text as update_session_text)
     from .core import Agenda, Posture, feature, describe_note, DrinkDetector, CameraWatch, CupVision
     from .memo import today as today_notes
     from .chat import Chat, chime
     from .activity import Activity
     from .reminders import Settings, ReminderState, quiet, weather_alert
-    from .speech import WAKE_REPLY, speak, precache, synthesize
+    from .speech import WAKE_REPLY, speak, precache
     from .wake import WakeController
     from .weather import weather
+    from .voice_runtime.realtime import LAG_ERROR
 
 CAL_OPEN = '摄像头已打开，请坐直，正在校准坐姿'
+CAL_START = '现在开始校准坐姿，请自然坐直。'
 CAL_MOVE = '检测到机位变化，请坐直，正在重新校准'
 CAL_DONE = '校准完成，已恢复坐姿监测'
 GREETING_INTRO = '你好，我是艾米，你的办公助手。'
+STARTUP_CAL_PENDING = 'pending'
+STARTUP_CAL_DONE = 'done'
+STARTUP_CAL_SKIPPED = 'skipped'
+VISION_INTERVAL = 0.35
+LOOP_DELAY = 0.06
+VOICE_LOOP_DELAY = 0.08
+DRAW_INTERVAL = 0.06
+VOICE_DRAW_INTERVAL = 0.15
+VOICE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+VOICE_STABLE_SECONDS = 10.0
+VOICE_RETRY_EXHAUSTED = '语音积压，自动重连失败，请点聊天重试'
 
 RIGHT_X = 520
 MAIN_X = 0
@@ -55,6 +69,10 @@ MEMO_CARD = (16, 104, 488, 306)
 MEMO_OLDER = (200, 52, 100, 42)
 MEMO_BACK = (304, 52, 96, 42)
 MEMO_NEWER = (404, 52, 100, 42)
+DAILY_PAGE = -1
+DAILY_OPEN = (174, 386, 172, 46)
+DAILY_STATS = (146, 334, 224, 48)
+MEMO_DONE = (186, 414, 148, 46)
 CAM_BTN_Y = 8
 CAM_BTN_H = 40
 CAM_BTN_W = 112
@@ -90,6 +108,62 @@ ERROR_TEXT = {
     '语音已断开，请检查网络后重开': '语音已断开，点聊天重连',
     '外放调节失败，请重新开麦': '外放调节失败，重开聊天',
 }
+
+
+class VoiceRecovery:
+    """Back off and reconnect only after the realtime audio backlog error."""
+    def __init__(self, delays=VOICE_RETRY_DELAYS, stable_after=VOICE_STABLE_SECONDS):
+        self.delays = tuple(float(delay) for delay in delays)
+        self.stable_after = float(stable_after)
+        self.reset()
+
+    def reset(self):
+        self.retry_at = None
+        self.attempts = 0
+        self.handled = False
+        self.connected_since = None
+        self.notice = ''
+
+    def cancel(self):
+        self.retry_at = None
+        self.connected_since = None
+        self.notice = ''
+        self.handled = True
+
+    def update(self, now, active, connected, error, microphone_disabled=False, can_retry=True):
+        if microphone_disabled:
+            self.cancel()
+            return None
+        if active:
+            self.retry_at = None
+            self.notice = ''
+            self.handled = False
+            if connected:
+                if self.connected_since is None:
+                    self.connected_since = now
+                elif now - self.connected_since >= self.stable_after:
+                    self.attempts = 0
+            else:
+                self.connected_since = None
+            return None
+        self.connected_since = None
+        if self.retry_at is not None:
+            if now < self.retry_at or not can_retry:
+                return None
+            self.retry_at = None
+            return 'retry'
+        if error == LAG_ERROR and not self.handled:
+            self.handled = True
+            if self.attempts >= len(self.delays):
+                self.notice = VOICE_RETRY_EXHAUSTED
+                return 'exhausted'
+            delay = self.delays[self.attempts]
+            self.attempts += 1
+            self.retry_at = now + delay
+            seconds = int(delay) if delay.is_integer() else delay
+            self.notice = '语音积压，%s秒后自动重连' % seconds
+            return 'scheduled'
+        return None
 
 
 def panel_layout():
@@ -229,12 +303,12 @@ def memo_alert_payload(hits):
     for note in hits:
         kind = note.get('kind')
         kinds.add(kind)
-        prefix = {'timer': '倒计时到了：', 'meeting': '会议提醒：'}.get(kind, '备忘：')
+        prefix = {'timer': '倒计时到了：', 'meeting': '会议提醒：'}.get(kind, '备忘录：')
         parts.append(prefix + note['text'])
     if kinds == {'timer'}:
         fallback = '时间到了'
     elif kinds & {'meeting', 'note'}:
-        fallback = '备忘时间到了'
+        fallback = '备忘录时间到了'
     else:
         fallback = '有新的提醒'
     return '；'.join(parts), fallback
@@ -812,7 +886,7 @@ def _draw_right_panel(frame, ui, now, pal, layout, label, flash):
                 icon_stop if live else icon_mic, label, pal,
                 flash=is_flashing(flash, 'chat', now))
     draw_button(frame, bx, layout['memo_y'], bw, layout['memo_h'],
-                '返回' if ui.page else '备忘', 'active' if ui.page else 'normal',
+                '返回' if ui.page else '备忘录', 'active' if ui.page else 'normal',
                 icon_back if ui.page else icon_note, label, pal,
                 flash=is_flashing(flash, 'memo', now))
     draw_button(frame, bx, layout['mute_y'], bw, layout['mute_h'],
@@ -879,7 +953,11 @@ def _draw_chat_page(frame, ui, now, pal, label, flash):
     # it is only a diagnostic aid and can be wrong while the cloud voice turn
     # is still correct.
     _centered(label, 260, 142, '艾米', mint, 1.55)
-    _centered(label, 260, 232, '你的桌边伙伴', muted, .62)
+    mode = '云端语音' if ui.chat.active() else '语音待命'
+    if getattr(ui, 'microphone_disabled', False):
+        mode = '麦克风已关'
+    camera = '镜头本地处理' if getattr(ui, 'camera_ready', False) else '镜头未启用'
+    _centered(label, 260, 232, camera + '  ·  ' + mode, muted, .62)
 
     chat = ui.chat
     tone = getattr(ui, 'tone', None)
@@ -887,7 +965,7 @@ def _draw_chat_page(frame, ui, now, pal, label, flash):
     if chat.active():
         status = getattr(chat, 'status', '') or '聊天中'
         if status == '请说话':
-            detail = '我在听，请直接说'
+            detail = '语音已连接云端，请直接说'
         elif status == '回答中':
             detail = '正在回答，请稍等'
         else:
@@ -909,6 +987,38 @@ def _draw_chat_page(frame, ui, now, pal, label, flash):
     notice = _notice_geometry(ui, now, 16, 488, 470)
     if notice:
         _draw_notice(frame, notice, pal, label)
+    else:
+        draw_button(frame, *DAILY_OPEN, '今日总结', 'normal', None, label, pal,
+                    align='center', scale=.72)
+
+
+def _draw_daily(frame, ui, now, pal, label):
+    ink, white, mint, amber, muted, bubble, line_c, surface, dim, danger = pal
+    data = ui.report
+    label(24, 72, '今日总结', white, 1.02)
+    label(144, 82, data['date'], muted, .62)
+    draw_button(frame, *MEMO_NEWER, '返回', 'normal', None, label, pal,
+                align='center', scale=.70)
+    for i, (title, key) in enumerate((('今日新增', 'created'), ('今日完成', 'completed'),
+                                      ('今日到期待办', 'pending_today'))):
+        x = 24 + 160*i
+        round_panel(frame, x, 122, 148, 88, 12, bubble, line_c)
+        label(x+14, 134, title, muted, .62)
+        label(x+14, 159, str(data[key]), mint if i == 1 else white, 1.14)
+    if data['presence_seconds'] is None:
+        label(24, 236, '在座、饮水动作与坐姿提醒统计已关闭', muted, .72)
+    else:
+        label(24, 236, '在座 %d 分钟    饮水动作 %d 次    坐姿提醒 %d 次' %
+              (data['presence_seconds']//60, data['drinks'], data['posture_alerts']), white, .68)
+    label(24, 279, '在座不等于工时。开启统计后仅在本机保存当天累计值。', muted, .59)
+    active = ui.prefs['stats_enabled']
+    draw_button(frame, *DAILY_STATS, '行为统计' + (' · 已开' if active else ' · 已关'),
+                'active' if active else 'normal', None, label, pal, align='center', scale=.68)
+    notice = _notice_geometry(ui, now, 16, 488, 470)
+    if notice:
+        _draw_notice(frame, notice, pal, label)
+    else:
+        label(24, 414, '语音对话和朗读备忘录会使用云端服务。', muted, .60)
 
 
 def _draw_history_page(frame, ui, now, pal, label, flash):
@@ -971,7 +1081,7 @@ def _draw_history_page(frame, ui, now, pal, label, flash):
 def _draw_memo_page(frame, ui, now, pal, label, flash):
     ink, white, mint, amber, muted, bubble, line_c, surface, dim, danger = pal
     frame.draw_rect(0, 48, MAIN_W, 432, ink, thickness=-1)
-    label(16, 58, '本机备忘', mint, .82)
+    label(16, 58, '本机备忘录', mint, .82)
     notes = list(getattr(ui.agenda, 'notes', []) or [])
     state = memo_page_state(notes, getattr(ui, 'page', 1))
     total = state['total']
@@ -985,7 +1095,7 @@ def _draw_memo_page(frame, ui, now, pal, label, flash):
         draw_line(frame, 248, 162, 272, 162, muted, 2)
         draw_line(frame, 248, 176, 272, 176, muted, 2)
         draw_line(frame, 248, 190, 264, 190, muted, 2)
-        _centered(label, 260, 216, '还没有备忘', white, .72)
+        _centered(label, 260, 216, '还没有备忘录', white, .72)
         _centered(label, 260, 246, '对艾米说「帮我记一下，明天下午三点交报告」', dim, .56)
         _centered(label, 260, 270, '或说「10 分钟后提醒我泡面」', dim, .56)
     else:
@@ -1012,7 +1122,7 @@ def _draw_memo_page(frame, ui, now, pal, label, flash):
         elif kind == 'meeting':
             tag_text, tag_c = '会议', amber
         else:
-            tag_text, tag_c = '备忘', mint
+            tag_text, tag_c = '备忘录', mint
         round_box(frame, 32, 118, 64, 24, 8, surface)
         _centered(label, 64, 123, tag_text, tag_c, .54)
         status = note.get('status')
@@ -1020,6 +1130,8 @@ def _draw_memo_page(frame, ui, now, pal, label, flash):
             st_text, st_fill, st_c = '已完成', mint, ink
         elif status == 'expired':
             st_text, st_fill, st_c = '已过期', surface, dim
+        elif note.get('fired_at'):
+            st_text, st_fill, st_c = '已触发', mint, ink
         elif note.get('remind_at'):
             st_text, st_fill, st_c = '待提醒', amber, ink
         else:
@@ -1049,6 +1161,9 @@ def _draw_memo_page(frame, ui, now, pal, label, flash):
     notice = _notice_geometry(ui, now, 16, 488, 470)
     if notice:
         _draw_notice(frame, notice, pal, label)
+    elif total and note.get('status') == 'pending' and note.get('repeat', 'none') == 'none':
+        draw_button(frame, *MEMO_DONE, '标记完成', 'normal', None, label, pal,
+                    align='center', scale=.69)
 
 
 def _draw_camera_page(frame, ui, now, pal, label, flash):
@@ -1152,7 +1267,9 @@ def draw(frame, ui, now):
     frame.draw_rect(0, 0, 640, 480, ink, thickness=-1)
     _draw_right_panel(frame, ui, now, pal, panel_layout(), label, flash)
     _draw_topbar(frame, ui, now, pal, label, flash)
-    if ui.page:
+    if ui.page == DAILY_PAGE:
+        _draw_daily(frame, ui, now, pal, label)
+    elif ui.page:
         _draw_memo_page(frame, ui, now, pal, label, flash)
     else:
         _draw_chat_page(frame, ui, now, pal, label, flash)
@@ -1215,17 +1332,21 @@ class Desk:
         agenda.water = now + agenda.interval
         agenda.walk = now + agenda.move
         self.chat = Chat(agenda)
+        self.chat.local_asr = True
+        self.archive = voice_archive.Recorder(agenda.path.parent)
+        self.restart_voice = False
+        self.voice_recovery = VoiceRecovery()
         self.activity = '摄像头启动中'
         self.tracker = Activity()
         self.pose = Posture(hold=self.settings.data['posture_hold_seconds'],
                             repeat=self.settings.data['posture_repeat_seconds'])
+        self.pose.auto = False
         self.drink = DrinkDetector()
         self.view = CameraWatch()
         self.cups = CupVision()
         self.vessels = []
         self.moved = False
         self.view_retry = 0
-        self.next_vision_log = 0
         self.state = ReminderState()
         self.weather_data = {}
         self.weather_stop = threading.Event()
@@ -1239,7 +1360,11 @@ class Desk:
         self.later_greeting = ''
         self.later_greeted = False
         self.wake = None
-        self.sessions = self._load_sessions()
+        self.sessions = [new_session()]
+        self.prefs = privacy.read(agenda.path.parent)
+        self.confirm_pref = None
+        self.report = None
+        self.next_prefs = 0
         self.session_id = self.sessions[0]['id']
         self.view_id = self.session_id
         self.scroll = 0
@@ -1254,6 +1379,8 @@ class Desk:
         self.camera_ready = False
         self.camera_retry_at = 0
         self.calibration_silent = False
+        self.startup_calibration = STARTUP_CAL_PENDING
+        self.startup_calibration_since = None
         self.microphone_disabled = False
         self.microphone_close_pending = False
         self.microphone_close_after = 0
@@ -1268,27 +1395,6 @@ class Desk:
         self.notice_kind = 'info'
         self.flash = (None, 0)
         self.tone = None
-
-    def _load_sessions(self):
-        path = self.agenda.path.with_name('chat_sessions.json')
-        sessions = load_sessions(path)
-        if not sessions:
-            legacy = load_chat(self.agenda.path.with_name('chat.json'))
-            session = new_session()
-            session['messages'] = legacy
-            if legacy:
-                first = next((m['text'] for m in legacy if m.get('text') and m['text'] != '语音消息'), '')
-                if first:
-                    session['title'] = first[:10]
-            sessions = [session]
-            save_sessions(path, sessions)
-        return sessions
-
-    def _save_sessions(self):
-        try:
-            save_sessions(self.agenda.path.with_name('chat_sessions.json'), self.sessions)
-        except OSError:
-            pass
 
     def current_messages(self):
         for session in self.sessions:
@@ -1314,7 +1420,6 @@ class Desk:
             self.sessions = self.sessions[:30]
             self.session_id = self.view_id = session['id']
         self.scroll = 0
-        self._save_sessions()
 
     def add_message(self, role, text, turn=None):
         if not any(s.get('id') == self.session_id for s in self.sessions):
@@ -1322,13 +1427,11 @@ class Desk:
         add_session_message(self.sessions, self.session_id, role, text, turn=turn)
         self.view_id = self.session_id
         self.scroll = 0
-        self._save_sessions()
 
     def update_user_text(self, text, turn=None):
         update_session_text(self.sessions, self.session_id, text, turn)
         if self.view_id == self.session_id:
             self.scroll = 0
-        self._save_sessions()
 
     def start_weather(self):
         def refresh():
@@ -1368,15 +1471,6 @@ class Desk:
                 except Exception:
                     notes = []
                 text = greeting_followup_text(data, notes)
-                if (text and self.settings.data.get('voice_enabled', True) and
-                        not quiet(time.time(), self.settings.data)):
-                    def warm():
-                        try:
-                            synthesize(text)
-                        except Exception:
-                            pass
-
-                    threading.Thread(target=warm, daemon=True).start()
                 self.followup_greeting = text
                 self.followup_greeting_ready = True
                 online = False
@@ -1428,6 +1522,48 @@ class Desk:
         messages = self.current_messages()
         self.scroll = max(0, min(max(0, len(messages) - 1), self.scroll + delta))
 
+    def voice_priority(self):
+        return self.chat.active() or self.restart_voice or self.voice_recovery.retry_at is not None
+
+    def update_voice_session(self, now):
+        active = self.chat.active()
+        if self.chat.rotate_session(now, force=not active):
+            self.apply_ui_action('home', now)
+            self.voice_recovery.reset()
+            if active and not self.chat.stop.is_set():
+                self.restart_voice = True
+                self.chat.toggle()
+        if self.restart_voice:
+            if self.microphone_disabled or not self.chat.microphone_enabled or self.exit_requested:
+                self.restart_voice = False
+            elif not active and not self.pending_audio and self.tone is None and not self.alert_interrupting:
+                self.restart_voice = False
+                self.chat.reset_turn()
+                self.chat.toggle()
+
+    def update_voice_recovery(self, now):
+        active = self.chat.active()
+        microphone_disabled = (self.microphone_disabled or
+                               not getattr(self.chat, 'microphone_enabled', True))
+        action = self.voice_recovery.update(
+            now, active, bool(getattr(self.chat, 'connected', False)),
+            str(getattr(self.chat, 'error', '') or ''), microphone_disabled,
+            can_retry=(self.tone is None and not self.alert_interrupting and
+                       not self.pending_audio))
+        if action == 'scheduled':
+            self.chat.error = self.voice_recovery.notice
+            print('Voice reconnect scheduled delay=%.1f attempts=%d' % (
+                self.voice_recovery.delays[self.voice_recovery.attempts - 1],
+                self.voice_recovery.attempts), flush=True)
+        elif action == 'retry':
+            self.chat.error = None
+            print('Voice reconnect attempt=%d' % self.voice_recovery.attempts, flush=True)
+            self.chat.toggle()
+        elif action == 'exhausted':
+            self.chat.error = self.voice_recovery.notice
+            print('Voice reconnect exhausted attempts=%d' % self.voice_recovery.attempts,
+                  flush=True)
+
     def announce(self, text, volume, fallback=None):
         if self.settings.data.get('voice_enabled', True):
             try:
@@ -1474,11 +1610,44 @@ class Desk:
         if self.chat.active():
             self.resume_chat = False
             self.alert_interrupting = False
+            self.voice_recovery.cancel()
             self.chat.toggle()
+
+    def refresh_privacy(self):
+        prefs = privacy.read(self.agenda.path.parent)
+        if not prefs['stats_enabled'] and self.prefs['stats_enabled']:
+            self.chat.daily.sample(False)
+        self.prefs = prefs
+
+    def toggle_preference(self, key, now):
+        self.refresh_privacy()
+        before = self.prefs[key]
+        if not self.confirm_pref or self.confirm_pref[:2] != (key, before) or now > self.confirm_pref[2]:
+            self.confirm_pref = (key, before, now + 6)
+            text = '再点一次，关闭并清除统计' if before else '再点一次，记录当天在座和动作总数'
+            self.alert(now, text)
+            return
+        self.confirm_pref = None
+        try:
+            privacy.update(self.agenda.path.parent, **{key: not before})
+            if key == 'stats_enabled' and before:
+                daily.clear_stats(self.agenda.path.parent)
+            self.alert(now, '设置已更新')
+        except OSError:
+            self.alert(now, '保存或清理失败，请检查设备存储', kind='error')
+        self.refresh_privacy()
+        self.report = self.chat.today_report()
 
     def tick(self, now, pair, people=None, fresh_pose=True):
         now_wall = time.time()
         quiet_now = quiet(now_wall, self.settings.data)
+        if now >= self.next_prefs:
+            self.next_prefs = now + 1
+            self.refresh_privacy()
+            if self.page == DAILY_PAGE:
+                self.report = self.chat.today_report()
+            if not self.camera_ready and self.prefs['stats_enabled']:
+                self.chat.daily.sample(False, enabled=True)
         self.chat.camera_enabled = bool(self.enabled and not self.camera_disabled)
         if self.tone and self.tone.done():
             try:
@@ -1502,6 +1671,9 @@ class Desk:
             self.resume_chat = False
             if should_resume:
                 self.chat.toggle()
+        self.update_voice_session(now)
+        if not self.restart_voice:
+            self.update_voice_recovery(now)
         calibration_busy = not self.calibration_silent and (
             self.pose.calibrating or (self.notice == CAL_DONE and now < self.until))
         if self.greeting_ready and not self.greeting_done and not calibration_busy:
@@ -1539,23 +1711,17 @@ class Desk:
             if self.wake.poll():
                 self.wake.stop()
                 if not self.chat.active():
+                    self.voice_recovery.reset()
                     self.alert(now, WAKE_REPLY, sound=self.tone is None, speak=True)
                     self.chat.toggle(wake_playback=self.tone)
-            busy = self.chat.active() or self.tone is not None
+            busy = self.voice_priority() or self.tone is not None
             if busy:
                 if self.wake.running():
                     self.wake.stop()
             elif self.wake.enabled and not self.wake.running():
                 self.wake.start()
-        try:
-            while True:
-                # The avatar page deliberately does not render local ASR
-                # transcripts or a conversation log. Drain events so the
-                # queue cannot grow while the cloud voice session keeps the
-                # authoritative turn.
-                self.chat.events.get_nowait()
-        except queue.Empty:
-            pass
+        # The paired desktop owns the history. CAM only buffers unconfirmed text.
+        self.archive.drain(self.chat.events)
         while True:
             try:
                 target = self.chat.ui_actions.get_nowait()
@@ -1568,6 +1734,8 @@ class Desk:
             self._finish_microphone_close()
         if not self.chat.active():
             self.chat.reset_turn()
+            if not self.voice_priority():
+                self.chat.release_idle_asr()
         present = self.tracker.present if self.camera_ready else True
         if present != self.was_present:
             if present:
@@ -1575,14 +1743,15 @@ class Desk:
             else:
                 self.agenda.pause(now)
             self.was_present = present
+        self.update_startup_calibration(now, present, quiet_now)
         if self.agenda.latest:
             self.agenda.latest = ''
-            self.alert(now, '备忘已保存，点备忘查看', kind='success')
+            self.alert(now, '备忘录已保存，点备忘录查看', kind='success')
         if now >= self.next_memo_check:
             self.next_memo_check = now + 1
             if not quiet_now:
                 try:
-                    hits = self.agenda.memo_due(now_wall, timers_only=self.chat.active())
+                    hits = self.agenda.memo_due(now_wall)
                 except OSError:
                     hits = []
                 if hits:
@@ -1609,20 +1778,49 @@ class Desk:
     def calibration_notice(self, now, text, quiet_now):
         # Discard stale queued prompts when the speaker was busy.
         self.pending_audio[:] = [item for item in self.pending_audio
-                                 if item[0] not in (CAL_OPEN, CAL_MOVE, CAL_DONE)]
+                                 if item[0] not in (CAL_OPEN, CAL_START, CAL_MOVE, CAL_DONE)]
         done = text == CAL_DONE
         self.alert(now, text, not quiet_now, True, kind='success' if done else 'info')
         self.until = now + (3 if done else 4)
         print('Desk calibration:', text, flush=True)
 
+    def skip_startup_calibration(self):
+        if self.startup_calibration == STARTUP_CAL_PENDING:
+            self.startup_calibration = STARTUP_CAL_SKIPPED
+            self.startup_calibration_since = None
+            self.pose.auto = False
+
+    def update_startup_calibration(self, now, present, quiet_now):
+        if self.startup_calibration != STARTUP_CAL_PENDING:
+            return
+        ready = (self.enabled and self.camera_ready and present and
+                 self.greeting_done and self.followup_greeting_done and
+                 self.tone is None and not self.pending_audio and not self.chat.active())
+        if not ready:
+            self.startup_calibration_since = None
+            return
+        if self.startup_calibration_since is None:
+            self.startup_calibration_since = now
+            return
+        if now - self.startup_calibration_since < 5:
+            return
+        self.startup_calibration = STARTUP_CAL_DONE
+        self.startup_calibration_since = None
+        self.view.reset()
+        self.drink.reset()
+        self.moved = False
+        self.calibration_silent = False
+        self.pose.begin_auto(now)
+        self.calibration_notice(now, CAL_START, quiet_now)
+
     def camera_opened(self, now, reconnect=False, announce=True):
+        self.startup_calibration = STARTUP_CAL_DONE
+        self.startup_calibration_since = None
         if not self.enabled or self.camera_disabled:
             return
-        if not reconnect and self.pose.calibrating:
-            # Join a fresh countdown or a manual request. A background session
-            # already sampling must not silently finish as the preview opens.
-            if not self.pose.rechecking or now < self.pose.start:
-                return
+        # Opening the preview or restoring the stream is not a calibration request.
+        if self.pose.base is not None or self.pose.calibrating:
+            return
         self.view.reset()
         self.drink.reset()
         self.moved = False
@@ -1639,9 +1837,9 @@ class Desk:
                     now - self.drink.last_contact < .8)
         if recorded:
             self.agenda.water = now + self.agenda.interval
+            self.activity = '已记录饮水 · 喝水提醒已重新计时'
             self.alert(now, '检测到饮水动作，重新计时', kind='success')
-            print('Desk: drinking confirmed, water timer reset', flush=True)
-        elif now < self.cups.retry:
+        elif now < self.cups.retry and not self.cups.pattern_hit:
             self.activity = '杯瓶模型不可用，稍后重试'
         elif now < self.drink.ready_at:
             self.activity = '饮水已记录 · %d秒后再识别' % int(self.drink.ready_at-now+.99)
@@ -1655,8 +1853,8 @@ class Desk:
                 self.calibration_notice(now, CAL_MOVE, quiet_now)
         self.moved = False
         previous_base = self.pose.base
-        if self.pose.update(now, sample, allow_alert=present and not quiet_now and self.pose.view_since is None):
-            print('Desk: posture alert', self.pose.status, self.pose.delta, flush=True)
+        posture = self.pose.update(now, sample, allow_alert=present and not quiet_now and self.pose.view_since is None)
+        if posture:
             self.alert(now, '注意坐姿，试着坐直、放松肩膀', True, True,
                        fallback='注意坐姿', interrupt=True)
         if drinking and (self.pose.base or self.pose.calibrating or self.pose.auto):
@@ -1668,14 +1866,13 @@ class Desk:
                 self.calibration_silent = False
             else:
                 self.calibration_notice(now, CAL_DONE, quiet_now)
-        if self.camera_page and now >= self.next_vision_log:
-            self.next_vision_log = now + 1
-            print('Desk vision:', self.pose.status, 'delta=', self.pose.delta,
-                  'vessels=', len(self.vessels), 'contact=', len(self.drink.hits),
-                  'cooldown=', max(0, round(self.drink.ready_at-now)),
-                  'model_retry=', now < self.cups.retry, flush=True)
+
+        self.chat.daily.sample(bool(self.camera_ready and present and len(people or []) == 1),
+                               enabled=self.prefs['stats_enabled'], drink=recorded, posture=posture)
 
     def start_calibration(self, now):
+        self.startup_calibration = STARTUP_CAL_DONE
+        self.startup_calibration_since = None
         self.flash = ('cam-cal', now + 0.15)
         self.view.reset()
         self.drink.reset()
@@ -1699,6 +1896,7 @@ class Desk:
             self.camera_opened(now)
         elif target == 'camera-off':
             self.camera_disabled = True
+            self.skip_startup_calibration()
             self.calibration_silent = False
             self.camera_page = False
             self.camera_ready = False
@@ -1711,6 +1909,8 @@ class Desk:
             self.agenda.resume(now)
             self.was_present = True
         elif target == 'microphone-off':
+            self.restart_voice = False
+            self.voice_recovery.cancel()
             self.microphone_disabled = True
             self.microphone_close_pending = True
             self.microphone_close_after = self.chat.reply_count
@@ -1728,6 +1928,11 @@ class Desk:
             self.chat.mic_muted = False
             if self.wake is not None:
                 self.wake.enabled = True
+        elif target == 'daily':
+            self.camera_page = False
+            self.report = self.chat.today_report()
+            self.page = DAILY_PAGE
+            self.confirm_pref = None
         elif target == 'memo':
             self.camera_page = False
             self.agenda.refresh()
@@ -1735,6 +1940,12 @@ class Desk:
         elif target == 'home':
             self.camera_page = False
             self.page = 0
+        elif target == 'exit':
+            if self.camera_page or self.page:
+                self.camera_page = False
+                self.page = 0
+            else:
+                self.exit_requested = True
 
     def tap(self, x, y, now):
         def flash(key):
@@ -1753,6 +1964,8 @@ class Desk:
             action = panel_hit(x, y)
             if action == 'chat':
                 flash('chat')
+                self.restart_voice = False
+                self.voice_recovery.reset()
                 self.microphone_disabled = False
                 self.microphone_close_pending = False
                 self.chat.microphone_enabled = True
@@ -1811,9 +2024,24 @@ class Desk:
             if error and not self.chat.active():
                 self.alert(now, friendly_error(error))
             return
+        if self.page == DAILY_PAGE:
+            if rect_contains(MEMO_NEWER, x, y):
+                self.page = 0
+            elif rect_contains(DAILY_STATS, x, y):
+                self.toggle_preference('stats_enabled', now)
+            return
+        if not self.page and rect_contains(DAILY_OPEN, x, y) and now >= self.until:
+            self.apply_ui_action('daily', now)
+            return
         if self.page:
             if y < 48:
                 return
+            if rect_contains(MEMO_DONE, x, y) and now >= self.until:
+                note = memo_page_state(self.agenda.notes, self.page)['note']
+                if note and note['status'] == 'pending' and note['repeat'] == 'none':
+                    result = self.agenda.invoke('desk_note_done', {'id': note['id']})
+                    self.alert(now, result.get('error', '已标记完成，计入今日总结' if note['kind'] != 'timer' else '已完成'))
+                    return
             self.agenda.refresh()
             notes = self.agenda.notes
             if not notes:
@@ -1837,7 +2065,7 @@ class Desk:
 
 
 def main():
-    print('Desk vision: auto-calibration on first frame and preview open', flush=True)
+    print('Desk vision: reusing posture calibration until manual reset or camera movement', flush=True)
     from maix import app, camera, display, image, nn, touchscreen
     image.load_font('desk', '/maixapp/share/font/SourceHanSansCN-Regular.otf', size=23)
     image.set_default_font('desk')
@@ -1854,6 +2082,7 @@ def main():
         ui.start_wake()
         ui.chat.prefetch()
         last_detect = 0.0
+        last_draw = 0.0
         people, pair = [], None
         last_pose_error = None
         control = None
@@ -1872,6 +2101,7 @@ def main():
                             pass
                         cam = None
                     ui.camera_ready = ui.enabled = False
+                    ui.skip_startup_calibration()
                     ui.points = None
                     people, pair = [], None
                     ui.vessels = []
@@ -1894,6 +2124,7 @@ def main():
                                 pass
                         cam = None
                         ui.camera_ready = ui.enabled = False
+                        ui.skip_startup_calibration()
                         ui.points = None
                         people, pair = [], None
                         ui.activity = '摄像头不可用'
@@ -1913,32 +2144,42 @@ def main():
                             pass
                         cam = None
                         ui.camera_ready = ui.enabled = False
+                        ui.skip_startup_calibration()
                         ui.points = None
                         people, pair = [], None
                         ui.activity = '摄像头重连中'
                         ui.chat.pose = (now, '镜头关闭或画面不可用')
                         ui.camera_retry_at = now + 2
-                    elif now - last_detect >= 0.35:
+                    else:
+                        voice_priority = ui.voice_priority()
+                        # Drink confirmation needs three fresh frames in 1.65 s,
+                        # including while chat is connected or reconnecting.
+                        frame_ready = now - last_detect >= VISION_INTERVAL
+                    if cam is not None and frame is not None and frame_ready:
                         if not ui.camera_ready:
                             ui.camera_ready = ui.enabled = True
-                            ui.camera_opened(time.monotonic(), reconnect=True, announce=False)
+                            if ui.startup_calibration == STARTUP_CAL_DONE:
+                                ui.camera_opened(time.monotonic(), reconnect=True, announce=False)
                         fresh_pose = True
                         ui.moved = False
                         ui.vessels = []
-                        if now >= ui.view_retry:
-                            try:
-                                edges = ui.view.edges(image.image2cv(frame, ensure_bgr=False, copy=False))
-                                ui.moved = ui.view.update(now, edges)
-                            except Exception as exc:
-                                ui.view_retry = now + 30
-                                print('Background tracking unavailable:', str(exc)[:120], flush=True)
+                        rgb = None
+                        try:
+                            rgb = image.image2cv(frame, ensure_bgr=False, copy=False)
+                            if not voice_priority and now >= ui.view_retry:
+                                ui.moved = ui.view.update(now, ui.view.edges(rgb))
+                        except Exception as exc:
+                            ui.view_retry = now + 30
+                            print('Frame analysis unavailable:', str(exc)[:120], flush=True)
                         last_detect = now
                         try:
                             raw = model.detect(frame, conf_th=.5, keypoint_th=.5)
                             people = pose_people(raw)
                             pair = feature(people)
                             if people:
-                                ui.vessels = ui.cups.boxes(now, frame, people, nn)
+                                ui.vessels = ui.cups.boxes(now, frame, people, nn, rgb=rgb)
+                            else:
+                                ui.cups.pattern_hit = False
                             ui.pose_hint = pose_hint(people, pair)
                             ui.points = people[0].points if len(people) == 1 else None
                             ui.activity = ui.tracker.update(people)
@@ -1992,18 +2233,25 @@ def main():
                 except Exception as exc:
                     print('Tick failure:', type(exc).__name__, flush=True)
                 try:
-                    draw(frame, ui, time.monotonic())
-                    screen.show(frame)
+                    draw_now = time.monotonic()
+                    draw_interval = (VOICE_DRAW_INTERVAL if ui.voice_priority()
+                                     else DRAW_INTERVAL)
+                    if draw_now - last_draw >= draw_interval:
+                        draw(frame, ui, draw_now)
+                        screen.show(frame)
+                        last_draw = draw_now
                 except Exception as exc:
                     print('Draw failure:', type(exc).__name__, flush=True)
-                time.sleep(.06)
+                time.sleep(VOICE_LOOP_DELAY if ui.voice_priority() else LOOP_DELAY)
         finally:
             if control:
                 control.sock.close()
             ui.weather_stop.set()
             if ui.wake is not None:
                 ui.wake.stop()
+            ui.chat.daily.flush()
             ui.chat.close()
+            ui.archive.drain(ui.chat.events, final=True)
             if cam is not None:
                 try:
                     cam.close()

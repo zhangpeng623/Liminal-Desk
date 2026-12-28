@@ -72,6 +72,7 @@ class WakeActivityTest(unittest.TestCase):
         self.assertFalse(should_wake(0.06, False, 1))
         self.assertTrue(should_wake(0.06, False, 2))
         self.assertTrue(should_wake(0.08, False, 1))
+        self.assertTrue(should_wake(0.07, False, 1))
         self.assertTrue(should_wake(0.06, True, 1))
         self.assertTrue(should_wake(0.20, False, 1))
         self.assertEqual(next_weak_streak(1, 0.06), 2)
@@ -157,7 +158,7 @@ class WakeControllerTest(unittest.TestCase):
 
     def test_matches_wake_tolerates_asr_variants(self):
         for text in ('你好艾米', '你好 艾米', '你好艾米莉', '你好 爱 你', '你号艾米',
-                     '你好阿米', '你好啊艾米', '嗯，你好爱米！'):
+                     '你好阿米', '你好啊艾米', '嗯，你好爱米！', '你还艾米', '你艾米'):
             self.assertTrue(matches_wake(text), text)
         for text in ('', '你好', '你 还 爱 你', '今天天气怎么样', None):
             self.assertFalse(matches_wake(text), text)
@@ -186,6 +187,7 @@ class WakeControllerTest(unittest.TestCase):
     def test_partial_callbacks(self):
         self.assertTrue(matches_wake_pieces(['你好', '艾米']))
         self.assertTrue(matches_wake_pieces(['你', '好', '艾', '米']))
+        self.assertTrue(matches_wake_pieces(['你', '好', '艾', '米', '今天', '天气']))
         self.assertTrue(matches_wake_pieces(['你好艾米', '今天的天气如何']))
         self.assertFalse(matches_wake_pieces(['你好', '天气', '艾米']))
 

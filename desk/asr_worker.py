@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from asr import clean_text, pick_text, speech_windows
+from asr import audio_directory, clean_text, pick_text, speech_windows
 
 MODEL = '/root/models/am_3332_192_int8.mud'
 LM = '/root/models/lmS/'
@@ -48,7 +48,7 @@ def main():
     except Exception as exc:
         print('ERROR maix ' + type(exc).__name__, flush=True)
         return 1
-    folder = Path(tempfile.mkdtemp(prefix='liminal-asr-', dir='/tmp'))
+    folder = Path(tempfile.mkdtemp(prefix='liminal-asr-', dir=audio_directory()))
     try:
         silent = folder / 'silent.wav'
         write_wav(silent, np.zeros(RATE, dtype=np.int16))
@@ -78,6 +78,7 @@ def main():
             text = ''
             try:
                 raw = Path(path).read_bytes()
+                Path(path).unlink(missing_ok=True)
                 samples = np.frombuffer(raw[:len(raw) // 4 * 4], dtype=np.float32)
                 samples = samples - float(np.mean(samples)) if len(samples) else samples
                 transcripts = []
@@ -97,8 +98,11 @@ def main():
             except Exception:
                 text = ''
             finally:
+                (folder / 'input.wav').unlink(missing_ok=True)
+                raw = samples = pcm = None
+                pieces.clear()
                 try:
-                    Path(path).unlink()
+                    Path(path).unlink(missing_ok=True)
                 except OSError:
                     pass
             print('TEXT ' + json.dumps(text, ensure_ascii=False), flush=True)

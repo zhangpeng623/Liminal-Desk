@@ -1,4 +1,4 @@
-"""Relay the CAM voice session and collect reply text for the touchscreen."""
+"""Relay the CAM voice session and collect final replies for desktop sync."""
 import asyncio
 import base64
 import json
@@ -103,6 +103,15 @@ class Timing:
         self.sent = 0
         self.acks = []
         self.lag = 0.0
+        self.local_lag = 0.0
+        self.ack_lag = 0.0
+
+    def _sample_lag(self, now):
+        local = max(0.0, now - self.expected) if self.expected is not None else 0.0
+        ack = max((max(0.0, now - sent_at) for _, sent_at in self.pending.values()), default=0.0)
+        self.local_lag = max(self.local_lag, local)
+        self.ack_lag = max(self.ack_lag, ack)
+        return local, ack
 
     def send(self, key, now):
         if self.expected is None:
@@ -110,19 +119,39 @@ class Timing:
         if key in self.pending:
             raise ValueError("Duplicate input")
         self.lag = max(0.0, now - self.expected)
-        self.pending[key] = self.expected
+        self.local_lag = max(self.local_lag, self.lag)
+        self.pending[key] = self.expected, now
         self.sent += 1
         self.expected += 1
         self.check(now)
 
     def check(self, now):
-        if self.lag > MAX_LAG or (self.pending and now - min(self.pending.values()) > MAX_LAG):
+        self._sample_lag(now)
+        if self.local_lag > MAX_LAG or self.ack_lag > MAX_LAG:
             raise TimeoutError(LAG_ERROR)
 
     def acknowledge(self, key, now):
         self.check(now)
         if key in self.pending:
-            self.acks.append(max(0, now - self.pending.pop(key)))
+            _, sent_at = self.pending.pop(key)
+            delay = max(0.0, now - sent_at)
+            self.acks.append(delay)
+            self.ack_lag = max(self.ack_lag, delay)
+
+    def diagnostic(self):
+        local_ms = round(self.local_lag * 1000)
+        ack_ms = round(self.ack_lag * 1000)
+        limit = round(MAX_LAG * 1000)
+        if local_ms >= limit and ack_ms >= limit:
+            likely = "both"
+        elif local_ms >= limit:
+            likely = "local"
+        elif ack_ms >= limit:
+            likely = "cloud"
+        else:
+            likely = "none"
+        return dict(likely=likely, local_ms=local_ms, ack_ms=ack_ms,
+                    pending=len(self.pending), sent=self.sent)
 
 
 def connect(runtime):
@@ -263,6 +292,8 @@ class TextSession:
             now = time.monotonic()
             if kind == "session.created":
                 self.established = True
+                self.voice.connected = True
+                self.voice.connected_at = now
                 if getattr(self.voice, "chat_only", False):
                     self.voice.status = "请说话"
                 self.timing.expected = now + 1
@@ -315,7 +346,10 @@ class TextSession:
                     print("Desk speech end", reason if reason in ("turn_eos","yield","listen","interrupt","interrupted","stop","max_tokens") else "other", flush=True)
                 if event.get("full_text"):
                     self.voice.reply = event["full_text"][-96:]
-                if event.get("reason") in ("turn_eos", "listen"):
+                # A yield can split a single utterance into several units. Other
+                # terminal events, including an interrupted reply, close the
+                # turn so its text and captured audio cannot leak into the next.
+                if event.get("reason") != "yield":
                     text = (event.get("full_text") or self.current or "").strip()
                     if text and getattr(self.voice, "on_reply", None) is not None:
                         try:
@@ -377,7 +411,15 @@ class TextSession:
                     self.voice.error = RECONNECT
                 await cloud.send('{"type":"session.close"}')
         except TimeoutError as exc:
-            self.voice.error = LAG_ERROR if str(exc) == LAG_ERROR else "语音连接超时"
+            if str(exc) == LAG_ERROR:
+                diagnostic = self.timing.diagnostic()
+                self.voice.backlog = diagnostic
+                print("Voice backlog likely=%s local_ms=%d ack_ms=%d pending=%d sent=%d" % (
+                    diagnostic["likely"], diagnostic["local_ms"], diagnostic["ack_ms"],
+                    diagnostic["pending"], diagnostic["sent"]), flush=True)
+                self.voice.error = LAG_ERROR
+            else:
+                self.voice.error = "语音连接超时"
         except ValueError as exc:
             if not self.voice.stop.is_set():
                 reasons = {"Audio only":"输入不是纯语音", "Expected one second of audio":"音频帧长度异常",
@@ -391,4 +433,5 @@ class TextSession:
                 print("Voice link", type(exc).__name__, flush=True)
                 self.voice.error = RECONNECT if self.established else "语音连接失败，请检查网络或绑定"
         finally:
+            self.voice.connected = False
             self.ended.set()

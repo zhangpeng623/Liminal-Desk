@@ -246,6 +246,29 @@ class DeskTest(unittest.TestCase):
         self.assertIn('本来就是空', self.a.invoke('desk_clear_memos', {})['message'])
         self.assertIn('error', self.a.invoke('desk_clear_memos', {'scope': 'all'}))
 
+    def test_delete_one_memo_by_newest_id_keeps_other_records(self):
+        from desk import memo
+        from desk.memo import stamp_of
+        self.a.invoke('desk_note', {
+            'task': '交报告', 'remind_at': '2026-12-25T09:00:00+08:00'})
+        self.a.invoke('desk_note', {
+            'task': '拿快递', 'remind_at': '2026-12-25T10:00:00+08:00'})
+        listing = self.a.invoke('desk_read', {})['message']
+        self.assertTrue(listing.startswith('最近的备忘录（从新到旧）'))
+        newest_id = self.a.notes[-1]['id']
+        self.assertLess(listing.index(newest_id), listing.index(self.a.notes[0]['id']))
+        result = self.a.invoke('desk_note_delete', {'id': newest_id})
+        self.assertEqual(result, {'message': '已删除：拿快递', 'id': newest_id})
+        self.assertEqual([note['text'] for note in memo.load(self.path)], ['交报告'])
+        self.assertEqual(
+            [note['text'] for note in self.a.memo_due(
+                stamp_of('2026-12-25T09:00:00+08:00'))],
+            ['交报告'])
+        self.assertEqual(
+            self.a.memo_due(stamp_of('2026-12-25T10:00:00+08:00')), [])
+        self.assertIn('error', self.a.invoke('desk_note_delete', {'id': 'missing'}))
+        self.assertIn('error', self.a.invoke('desk_note_delete', {}))
+
     def test_desk_note_timer_kind_without_time_rejected(self):
         before = len(self.a.notes)
         result = self.a.invoke('desk_note', {'task': '喝水', 'kind': 'timer'})
@@ -326,9 +349,18 @@ class DeskTest(unittest.TestCase):
             srv = chat_module.Notes(chat)
             try:
                 names = {tool['name'] for tool in srv.definitions()}
+                import json
+                from urllib.request import urlopen
+                url = next(t['url'] for t in srv.definitions() if t['name'] == 'desk_read')
+                self.a.invoke('desk_note', {'task': '整理材料'})
+                for body in (b'', b'null', b'{}', b'{"target":"memo"}'):
+                    with urlopen(url, data=body, timeout=3) as response:
+                        self.assertIn('整理材料', json.load(response)['message'])
+                    self.assertEqual(chat.ui_actions.get_nowait(), 'memo')
             finally:
                 srv.close()
             self.assertIn('desk_calendar', names)
+            self.assertIn('desk_note_delete', names)
             self.assertIn('desk_snooze', names)
             self.assertIn('desk_settings', names)
             self.assertIn('desk_clear_memos', names)
@@ -369,6 +401,8 @@ class DeskTest(unittest.TestCase):
             self.assertIn('desk_timer', chat_module.PROMPT)
             self.assertIn('desk_settings', chat_module.PROMPT)
             self.assertIn('desk_clear_memos', chat_module.PROMPT)
+            self.assertIn('desk_note_delete', chat_module.PROMPT)
+            self.assertIn('删除第一个事情的备忘录', chat_module.PROMPT)
             self.assertIn('desk_open', chat_module.PROMPT)
             self.assertIn('desk_camera', chat_module.PROMPT)
             self.assertIn('desk_microphone', chat_module.PROMPT)
@@ -376,9 +410,27 @@ class DeskTest(unittest.TestCase):
             self.assertIn('pc_open', chat_module.PROMPT)
             self.assertIn('禁止调用 desk_snooze', chat_module.PROMPT)
             self.assertIn('清空备忘录', chat_module.PROMPT)
-            result = chat.invoke('desk_open', {'target': 'memo'})
-            self.assertIn('打开备忘', result['message'])
+            self.assertIn('看看备忘录有什么', chat_module.PROMPT)
+            self.assertIn('关闭备忘录', chat_module.PROMPT)
+            self.assertIn('返回摄像头', chat_module.PROMPT)
+            self.assertIn('返回备忘录', chat_module.PROMPT)
+            self.assertIn('退出应用', chat_module.PROMPT)
+            self.assertIn('子页面说“退出”只返回主界面', chat_module.PROMPT)
+            self.assertIn("desk_open（target='memo'）", chat_module.PROMPT)
+            self.assertIn("desk_open（target='home'）", chat_module.PROMPT)
+            self.assertIn("target 填 exit", chat_module.PROMPT)
+            result = chat.invoke('desk_read', {})
+            self.assertEqual('没有备忘录', result['message'])
             self.assertEqual(chat.ui_actions.get_nowait(), 'memo')
+            result = chat.invoke('desk_open', {'target': 'memo'})
+            self.assertEqual('没有备忘录', result['message'])
+            self.assertEqual(chat.ui_actions.get_nowait(), 'memo')
+            result = chat.invoke('desk_open', {'target': 'home'})
+            self.assertIn('关闭当前页面', result['message'])
+            self.assertEqual(chat.ui_actions.get_nowait(), 'home')
+            result = chat.invoke('desk_open', {'target': 'exit'})
+            self.assertIn('退出', result['message'])
+            self.assertEqual(chat.ui_actions.get_nowait(), 'exit')
             result = chat.invoke('desk_camera', {'action': 'close'})
             self.assertIn('关闭摄像头', result['message'])
             self.assertEqual(chat.ui_actions.get_nowait(), 'camera-off')
@@ -890,11 +942,17 @@ class DeskMainHelpersTest(unittest.TestCase):
         text, fallback = memo_alert_payload([
             {'kind': 'meeting', 'text': '例会'}, {'kind': 'note', 'text': '交报告'}])
         self.assertEqual((text, fallback),
-                         ('会议提醒：例会；备忘：交报告', '备忘时间到了'))
+                         ('会议提醒：例会；备忘录：交报告', '备忘录时间到了'))
         text, fallback = memo_alert_payload([{'text': '其他'}])
-        self.assertEqual((text, fallback), ('备忘：其他', '有新的提醒'))
+        self.assertEqual((text, fallback), ('备忘录：其他', '有新的提醒'))
         self.assertEqual(due_alert_fallback('该喝水了'), '该喝水了')
         self.assertEqual(due_alert_fallback('起来走走'), '休息一下')
+
+    def test_user_facing_wording_always_uses_full_memo_name(self):
+        root = Path(__file__).resolve().parents[1] / 'desk'
+        for source in root.rglob('*.py'):
+            text = source.read_text('utf8')
+            self.assertNotRegex(text, '备忘(?!录)', str(source))
 
 
 if __name__ == '__main__':

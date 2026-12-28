@@ -1,4 +1,4 @@
-"""Memo storage v2 with optional one-shot reminder times.
+"""Memo storage with optional reminders and explicit completion timestamps.
 
 Works both on the CAM (flat imports) and in tests (package imports).
 """
@@ -204,7 +204,7 @@ def normalize(items):
         return result
     for index, item in enumerate(items):
         if isinstance(item, str) and item.strip():
-            result.append(dict(id='legacy-%d' % (index + 1), text=item.strip(), created_at='',
+            result.append(dict(id='legacy-%d' % (index + 1), text=item.strip(), created_at='', completed_at=None,
                                remind_at=None, status='pending', fired_at=None, kind='note',
                                repeat='none', early_minutes=0, source='local', external_id=None,
                                snoozed_at=None))
@@ -222,8 +222,10 @@ def normalize(items):
             external = item.get('external_id')
             external = external.strip() if isinstance(external, str) and external.strip() else None
             snoozed = item.get('snoozed_at') if isinstance(item.get('snoozed_at'), str) else None
+            completed = item.get('completed_at') if status == 'done' else None
             result.append(dict(id=str(item.get('id') or new_id()), text=item['text'].strip(),
                                created_at=item.get('created_at') or '',
+                               completed_at=completed if isinstance(completed, str) else None,
                                remind_at=remind,
                                status=status if status in STATUSES else 'pending',
                                fired_at=item.get('fired_at'),
@@ -261,11 +263,28 @@ def clear(path):
     return count, []
 
 
+def delete(path, ident):
+    """Permanently remove one record and its pending reminder."""
+    if not isinstance(ident, str) or not ident:
+        raise ValueError('需要备忘录编号')
+    with _locked(path):
+        notes = load(path)
+        for index, note in enumerate(notes):
+            if note['id'] == ident:
+                removed = notes.pop(index)
+                save(path, notes)
+                return removed, notes
+    return None, notes
+
+
 def add(path, text, remind_at=None, now=None, kind='note', repeat='none', early_minutes=0,
-        source='local', external_id=None):
+        source='local', external_id=None, completed=False):
     text = (text or '').strip() if isinstance(text, str) else ''
     if not 1 <= len(text) <= 100:
         raise ValueError('请用一到一百字记录')
+    if type(completed) is not bool or (completed and (
+            kind != 'note' or remind_at or repeat != 'none' or early_minutes)):
+        raise ValueError('已完成的工作不能设置提醒')
     if kind not in KINDS:
         raise ValueError('提醒类型不正确')
     if repeat not in REPEATS:
@@ -287,8 +306,10 @@ def add(path, text, remind_at=None, now=None, kind='note', repeat='none', early_
         raise ValueError('倒计时需要设置提醒时间')
     with _locked(path):
         notes = load(path)
-        note = dict(id=new_id(now), text=text, created_at=now_iso(now), remind_at=remind,
-                    status='pending', fired_at=None, kind=kind,
+        created_at = now_iso(now)
+        note = dict(id=new_id(now), text=text, created_at=created_at, remind_at=remind,
+                    status='done' if completed else 'pending',
+                    completed_at=created_at if completed else None, fired_at=None, kind=kind,
                     repeat=repeat, early_minutes=early_minutes,
                     source=source, external_id=external_id, snoozed_at=None)
         notes.append(note)
@@ -325,7 +346,7 @@ def upsert(path, text, external_id, remind_at=None, now=None, kind='note', repea
         note = next((item for item in notes if item.get('external_id') == external_id), None)
         if note is None:
             note = dict(id=new_id(now), text=text, created_at=now_iso(now), remind_at=remind,
-                        status='pending', fired_at=None, kind=kind,
+                        status='pending', completed_at=None, fired_at=None, kind=kind,
                         repeat=repeat, early_minutes=early_minutes,
                         source=source, external_id=external_id, snoozed_at=None)
             notes.append(note)
@@ -374,13 +395,16 @@ def cancel_missing(path, source, keep_ids, now_epoch=None):
 
 def done(path, ident, now=None):
     if not isinstance(ident, str) or not ident:
-        raise ValueError('需要备忘编号')
+        raise ValueError('需要备忘录编号')
     with _locked(path):
         notes = load(path)
         for note in notes:
             if note['id'] == ident:
-                note['status'] = 'done'
-                save(path, notes)
+                # A repeated request (including one for an old, undated
+                # completion) must never count yesterday's work again today.
+                if note['status'] != 'done':
+                    note.update(status='done', completed_at=now_iso(now))
+                    save(path, notes)
                 return note, notes
     return None, notes
 
@@ -410,14 +434,12 @@ def _next_repeat(moment, repeat, now_epoch):
     return nxt
 
 
-def due(path, now_epoch, timers_only=False):
+def due(path, now_epoch):
     with _locked(path):
         notes = load(path)
         hits = []
         changed = False
         for note in notes:
-            if timers_only and note.get('kind') != 'timer':
-                continue
             if note.get('status') == 'pending' and note.get('remind_at') and not note.get('fired_at'):
                 try:
                     when = stamp_of(note['remind_at'])
@@ -457,7 +479,7 @@ def due(path, now_epoch, timers_only=False):
 
 def snooze(path, ident, minutes, now=None):
     if not isinstance(ident, str) or not ident:
-        raise ValueError('需要备忘编号')
+            raise ValueError('需要备忘录编号')
     if type(minutes) is not int or not 1 <= minutes <= 240:
         raise ValueError('延后时间需为 1 到 240 分钟的整数')
     stamp = time.time() if now is None else now
@@ -540,7 +562,7 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(notes, ensure_ascii=False))
             else:
-                print('\n'.join(describe(note) for note in reversed(notes)) or '没有备忘')
+                print('\n'.join(describe(note) for note in reversed(notes)) or '没有备忘录')
         elif args.command == 'add':
             note, _ = add(args.path, args.task, args.remind_at,
                           kind=args.kind, repeat=args.repeat, early_minutes=args.early_minutes)
@@ -551,7 +573,7 @@ def main(argv=None):
         else:
             note, _ = done(args.path, args.id)
             if note is None:
-                raise ValueError('没有这条备忘')
+                raise ValueError('没有这条备忘录')
             if args.json:
                 print(json.dumps(note, ensure_ascii=False))
             else:

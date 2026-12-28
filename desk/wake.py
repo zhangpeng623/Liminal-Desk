@@ -11,6 +11,8 @@ from pathlib import Path
 WAKE_PATTERNS = (
     re.compile(r'你[好号][啊呀]?[艾爱哎唉挨阿][米咪蜜迷密觅谜莉丽民敏明命名]'),
     re.compile(r'你[好号][啊呀]?[艾爱哎唉挨阿][你泥]'),
+    re.compile(r'你[还海孩害][艾爱哎唉挨阿][米咪蜜迷密觅谜莉丽民敏明命名]'),
+    re.compile(r'你[好号]?[艾爱哎唉挨阿][米咪蜜迷密觅谜莉丽民敏明命名]'),
 )
 
 
@@ -29,7 +31,7 @@ def matches_wake_pieces(pieces):
         if not isinstance(piece, str) or not piece.strip():
             continue
         recent.append(piece)
-        recent = recent[-4:]
+        recent = recent[-6:]
         if matches_wake(''.join(recent)):
             return True
     return False

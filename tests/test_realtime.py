@@ -57,6 +57,32 @@ class TransportTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             t.send("late",1 + MAX_LAG + .01)
 
+    def test_backlog_diagnostic_distinguishes_local_send_and_cloud_ack(self):
+        t = Timing()
+        t.expected = 1
+        t.send("normal", 1.25)
+        self.assertEqual(t.diagnostic(), dict(
+            likely="none", local_ms=250, ack_ms=0, pending=1, sent=1))
+        t.acknowledge("normal", 2)
+        self.assertEqual(t.diagnostic()["ack_ms"], 750)
+        self.assertEqual(t.acks, [0.75])
+
+        local = Timing()
+        local.expected = 1
+        with self.assertRaises(TimeoutError):
+            local.send("late", 1 + MAX_LAG + .01)
+        diagnostic = local.diagnostic()
+        self.assertEqual(diagnostic["likely"], "local")
+        self.assertGreaterEqual(diagnostic["local_ms"], round(MAX_LAG * 1000))
+
+        cloud = Timing()
+        cloud.send("waiting", 1)
+        with self.assertRaises(TimeoutError):
+            cloud.check(1 + MAX_LAG + .01)
+        diagnostic = cloud.diagnostic()
+        self.assertEqual(diagnostic["likely"], "cloud")
+        self.assertGreaterEqual(diagnostic["ack_ms"], round(MAX_LAG * 1000))
+
     def test_silent_handshake(self):
         tools = [dict(function=dict(name=n)) for n in [*TOOLS,"web_search"]]
         event = dict(type="session.init",payload=dict(protocol_version="5",fc_duplex=True,
@@ -171,6 +197,8 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.voice.status, '连接中')
         await self.s.downstream(Pipe(), Pipe(dict(type='session.created')))
         self.assertEqual(self.voice.status, '请说话')
+        self.assertTrue(self.voice.connected)
+        self.assertGreater(self.voice.connected_at, 0)
 
     async def test_empty_yield_does_not_flush_chat_tail(self):
         self.voice.chat_only=True
@@ -238,6 +266,19 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
             dict(type="response.spoken.end", reason="turn_eos", full_text="你好，我是艾米")))
         self.assertEqual(events[-1], ('reply', '你好，我是艾米'))
         self.assertEqual(self.voice.reply, "你好，我是艾米")
+
+    async def test_interrupted_and_unlabelled_replies_do_not_merge_turns(self):
+        replies = []
+        self.voice.on_reply = replies.append
+        await self.s.downstream(Pipe(), Pipe(
+            dict(type='response.spoken.delta', steps=[dict(kind='text', text='原话')]),
+            dict(type='response.spoken.end', reason='interrupted'),
+            dict(type='response.spoken.end', full_text='确认新会话'),
+            dict(type='response.spoken.delta', steps=[dict(kind='text', text='本轮')]),
+            dict(type='response.spoken.end', reason='yield'),
+            dict(type='response.spoken.delta', steps=[dict(kind='text', text='结束')]),
+            dict(type='response.spoken.end', reason='turn_eos')))
+        self.assertEqual(replies, ['原话', '确认新会话', '本轮结束'])
 
     async def test_short_phrase_starts_turn_but_click_does_not(self):
         events = []

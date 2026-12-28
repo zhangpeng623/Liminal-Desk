@@ -1,6 +1,6 @@
 id: liminal_desk
 name: Liminal Desk
-version: 0.6.2
+version: 0.8.2
 author: Liminal
 desc: Desktop chat, notes and proactive reminders
 files:
@@ -17,6 +17,10 @@ files:
   - bridge.py
   - core.py
   - memo.py
+  - daily.py
+  - privacy.py
+  - desktop_api.py
+  - voice_archive.py
   - calendar_sync.py
   - speech.py
   - reminders.py

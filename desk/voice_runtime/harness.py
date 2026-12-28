@@ -70,6 +70,9 @@ class Harness:
         self.stop = threading.Event()
         self.status = "语音关闭"
         self.error = None
+        self.connected = False
+        self.connected_at = 0.0
+        self.backlog = None
         self.silent = True
         self.feedback = self.reply = ""
         self.settings_path = Path(settings_path) if settings_path else None
@@ -148,6 +151,8 @@ class Harness:
             return
         self.stop.clear()
         self.error = None
+        self.connected = False
+        self.connected_at = 0.0
         self.feedback = self.reply = ""
         self.status = "连接中"
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -176,6 +181,7 @@ class Harness:
             self.error = "语音启动失败，请检查官方组件"
         finally:
             self.status = "语音关闭"
+            self.connected = False
 
     async def _text(self, server, folder, data):
         import websockets

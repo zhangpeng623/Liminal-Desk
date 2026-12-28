@@ -19,11 +19,11 @@ MODEL = '/root/models/am_3332_192_int8.mud'
 LM = '/root/models/lmS/'
 DEFAULT_KEYWORD = 'ni3 hao3 ai4 mi3'
 KEYWORD = (os.environ.get('LIMINAL_WAKE_KEYWORD') or '').strip() or DEFAULT_KEYWORD
-GATE = float(os.environ.get('LIMINAL_WAKE_GATE', '0.035'))
-HIGH_GATE = float(os.environ.get('LIMINAL_WAKE_HIGH_GATE', '0.08'))
-MIN_RMS = float(os.environ.get('LIMINAL_WAKE_RMS', '0.0012'))
+GATE = float(os.environ.get('LIMINAL_WAKE_GATE', '0.02'))
+HIGH_GATE = float(os.environ.get('LIMINAL_WAKE_HIGH_GATE', '0.07'))
+MIN_RMS = float(os.environ.get('LIMINAL_WAKE_RMS', '0.0008'))
 NOISE_RATIO = float(os.environ.get('LIMINAL_WAKE_NOISE', '1.10'))
-RECORD_VOLUME = int(os.environ.get('LIMINAL_WAKE_RECORD_VOLUME', '82'))
+RECORD_VOLUME = int(os.environ.get('LIMINAL_WAKE_RECORD_VOLUME', '88'))
 RATE = 16000
 WINDOW = int(2.048 * RATE)
 STEP = int(0.256 * RATE)
@@ -54,14 +54,14 @@ def focus_speech(samples):
     frames = data[:usable].reshape(-1, hop)
     levels = frames.std(axis=1)
     floor = float(np.percentile(levels, 20))
-    threshold = max(MIN_RMS * 0.65, floor * 1.12)
+    threshold = max(MIN_RMS * 0.65, floor * 1.08)
     active = np.where(levels >= threshold)[0]
     if len(active) == 0:
         result = np.zeros(WINDOW, dtype=np.float32)
         result[:min(WINDOW, len(data))] = data[:WINDOW]
         return result
-    first = max(0, int(active[0]) * hop - int(0.24 * RATE))
-    last = min(len(data), (int(active[-1]) + 1) * hop + FRAME + int(0.24 * RATE))
+    first = max(0, int(active[0]) * hop - int(0.30 * RATE))
+    last = min(len(data), (int(active[-1]) + 1) * hop + FRAME + int(0.30 * RATE))
     if last - first > WINDOW:
         centre = (first + last) // 2
         first = max(0, centre - WINDOW // 2)

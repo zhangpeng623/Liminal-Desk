@@ -29,15 +29,22 @@ with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool:
         assert not data['video']['enabled']
         tools = data['tools']['custom']['http']
         names = {t['name'] for t in tools}
-        assert names == {'desk_note', 'desk_read', 'desk_note_done', 'desk_snooze', 'desk_timer',
+        assert names == {'desk_note', 'desk_read', 'desk_note_done', 'desk_note_delete', 'desk_snooze', 'desk_timer',
                          'desk_settings', 'desk_clear_memos', 'desk_open',
                          'desk_camera', 'desk_microphone', 'desk_volume',
                          'desk_status', 'desk_pose', 'pc_time', 'pc_status', 'pc_open',
-                         'desk_weather', 'desk_location', 'desk_calendar'}, names
+                         'desk_weather', 'desk_location', 'desk_calendar', 'desk_daily', 'desk_log_work',
+                         'desk_new_session'}, names
         note_tool = next(t for t in tools if t['name'] == 'desk_note')
         req = Request(note_tool['url'], data=json.dumps({'task': 'hello'}).encode())
         assert 'message' in json.load(urlopen(req, timeout=3))
         assert ui.agenda.notes[0]['text'] == 'hello'
+        assert 'hello' in ui.chat.invoke('desk_read', {})['message']
+        assert 'message' in ui.chat.invoke('desk_log_work', {'task': 'finished test'})
+        assert '完成了1项' in ui.chat.invoke('desk_daily', {})['message']
+        ui.tick(0, None, fresh_pose=False)
+        draw(frame, ui, 0)
+        ui.apply_ui_action('home', 0)
         timer = next(tool for tool in tools if tool['name'] == 'desk_timer')
         req = Request(timer['url'], data=json.dumps({'seconds': 30, 'label': '喝水'}).encode())
         assert json.load(urlopen(req, timeout=3)) == {'message': '好的，30秒后提醒你喝水'}
@@ -46,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool:
         assert realtime.text_init(dict(type='session.init', payload=payload), True)['payload']['generate_audio']
     finally:
         srv.close()
-    ui.tap(580, 131, 0)   # 备忘按钮命中区 (528..632, 112..156)
+    ui.tap(580, 131, 0)   # 备忘录按钮命中区 (528..632, 112..156)
     ui.chat.silent = True
     ui.tick(0, None)
     ui.tap(220, 20, 1)    # 喝水试响胶囊命中区 (76..236, 4..44)

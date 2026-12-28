@@ -19,3 +19,9 @@ settings.json
 location.json
 volume.json
 chat_sessions.json
+
+.maixpy/
+node_modules/
+*.sqlite3*
+modelbest.bin
+*.exe

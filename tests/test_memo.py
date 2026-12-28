@@ -59,6 +59,19 @@ class MemoTest(unittest.TestCase):
         self.assertEqual(note['source'], 'local')
         self.assertIsNone(note['external_id'])
 
+    def test_delete_removes_only_selected_note_and_its_reminder(self):
+        first, _ = memo.add(self.path, '第一条', '2026-12-25T09:00:00+08:00')
+        second, _ = memo.add(self.path, '第二条', '2026-12-25T10:00:00+08:00')
+        removed, notes = memo.delete(self.path, first['id'])
+        self.assertEqual(removed['id'], first['id'])
+        self.assertEqual([note['id'] for note in notes], [second['id']])
+        self.assertEqual([note['text'] for note in memo.load(self.path)], ['第二条'])
+        hits, _ = memo.due(self.path, memo.stamp_of('2026-12-25T09:00:00+08:00'))
+        self.assertEqual(hits, [])
+        self.assertIsNone(memo.delete(self.path, 'missing')[0])
+        with self.assertRaises(ValueError):
+            memo.delete(self.path, '')
+
     def test_spoken_calendar_dates_are_real_reminders(self):
         now = memo.datetime(2026, 12, 26, 18, 0, tzinfo=memo.TZ).timestamp()
         cases = {

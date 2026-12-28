@@ -1,13 +1,16 @@
 """Pure state machine. Times are monotonic seconds, coordinates in camera pixels."""
+import math
 import re
 import threading
 import time
 from pathlib import Path
 from statistics import median
+from typing import NamedTuple
 
 try:
     from asr import normalize_text
     from memo import add as add_note, after as after_time, clear as clear_notes
+    from memo import delete as delete_note
     from memo import done as done_note, describe as describe_note
     from memo import due as due_notes, load as load_notes, parse_time as parse_reminder_time
     from memo import recent as recent_notes, snooze as snooze_note
@@ -16,6 +19,7 @@ try:
 except ImportError:
     from .asr import normalize_text
     from .memo import add as add_note, after as after_time, clear as clear_notes
+    from .memo import delete as delete_note
     from .memo import done as done_note, describe as describe_note
     from .memo import due as due_notes, load as load_notes, parse_time as parse_reminder_time
     from .memo import recent as recent_notes, snooze as snooze_note
@@ -145,30 +149,273 @@ class CameraWatch:
         return False
 
 
+class ThermosBox(NamedTuple):
+    """Bottle localized by the lid, neck and body profile at the mouth."""
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+class ThermosPattern:
+    """Sparse colour/shape template for the user's open flip-top bottle."""
+
+    # Reference rim (252,162), shoulder span 256. Each row samples one patch:
+    # lid, neck, dark body, transition, frosted base, beside lid, below body.
+    PATCHES = (
+        ((212,84), (228,84), (216,100), (232,100), (216,116), (230,116)),
+        ((216,144), (232,144), (222,160), (240,160), (224,176), (242,176)),
+        ((156,177), (183,160), (202,175), (189,190), (170,200), (154,212)),
+        ((132,171), (120,184), (134,194), (118,207), (138,214), (126,225)),
+        ((72,191), (93,191), (72,208), (93,208), (72,225), (93,225)),
+        ((170,88), (190,88), (174,108), (190,108), (158,122), (178,122)),
+        ((168,238), (185,228), (201,217), (220,204), (216,220), (195,231)),
+    )
+
+    # With the base pointing at the camera the apparent length shrinks,
+    # and the hinged lid moves past the neck instead of above the body.
+    # Sample relative to the neck, at a reference shoulder span of 352 px.
+    END_PATCHES = (
+        ((24, -40), (40, -52), (49, -30), (34, -23)),     # lid
+        ((-15, -10), (-2, -4), (-17, 9), (2, 12)),       # neck
+        ((-65, -12), (-50, -4), (-48, 12), (-65, 17)),   # body
+        ((-115, -15), (-145, -20), (-112, 12), (-140, 14)),  # base
+        ((-159, 17), (-153, 32), (-128, 43), (-87, 29)),  # frosted rim
+        ((79, -24), (71, 3), (41, 13), (22, 30)),         # outside lid
+        ((-106, 74), (-76, 68), (-48, 62), (-25, 54)),    # below bottle
+    )
+
+    def __init__(self):
+        self.offsets = self._variants(
+            self.PATCHES, [(8, 186), (222, 120), (258, 170), (35, 280)],
+            (252, 162), 256, (0, -14, 14), range(-48, 1, 12), range(-36, 13, 12))
+        self.end_offsets = self._variants(
+            self.END_PATCHES, [(-185, -56), (-185, 56), (20, -36), (20, 36)],
+            (0, 0), 352, (-38, -22, -8, 7, 22), range(-42, 22, 21), range(-55, 30, 21))
+
+    @staticmethod
+    def _variants(patches, corners, origin, span, angles, xs, ys):
+        import numpy as np
+        # Precompute mirrored poses and small variations in tilt, scale and
+        # nose-to-rim distance. No camera frames are kept between inferences.
+        points = np.vstack((np.reshape(patches, (-1, 2)), corners)) - origin
+        variants = []
+        for side in (1, -1):
+            for angle in angles:
+                c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+                rotated = points @ [[c, s], [-s, c]]
+                for scale in (.8, 1., 1.2):
+                    for dx in xs:
+                        for dy in ys:
+                            variants.append((rotated * scale + (dx, dy)) * (side, 1))
+        return np.asarray(variants, dtype=np.float32) / span
+
+    def match(self, rgb, geom):
+        import cv2
+        small = cv2.resize(rgb, (80, 60), interpolation=cv2.INTER_AREA)
+        return (self._match_view(small, geom, self.offsets, end_on=False)
+                or self._match_view(small, geom, self.end_offsets, end_on=True))
+
+    @staticmethod
+    def _match_view(small, geom, offsets, end_on):
+        import cv2
+        import numpy as np
+        mx, my, span = geom
+        coords = offsets * span + np.float32([mx, my])
+        grid = coords[:, :-4] / 8 - .5
+        pixels = cv2.remap(small, grid, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        patches = pixels.reshape(len(grid), 7, -1, 3).astype(np.float32)
+        light = (patches[..., 0] + patches[..., 1] + patches[..., 2]) / 3
+        lid, neck, body, middle, base, beside, below = light.mean(axis=2).T
+        colour = patches[:, :, :, 0] - patches[:, :, :, 2]
+        neutral = np.abs(colour[:, :5]).mean(axis=(1, 2))
+        # Don't let the replicated image border supply a missing lid or base.
+        bottle = grid[:, :5 * patches.shape[2]]
+        inside = ((bottle[:, :, 0] >= 0) & (bottle[:, :, 0] < 79)
+                  & (bottle[:, :, 1] >= 0) & (bottle[:, :, 1] < 59))
+        valid = ((inside.mean(axis=1) >= .9) & (neutral < 16)
+                 & (np.abs(lid - neck) < 32) & (coords[:, -4:, 1].max(axis=1) >= my))
+        if end_on:
+            # The exposed base has a brighter ring. Also require a colour
+            # boundary around the neutral bottle to reject plain dark objects.
+            boundary = colour[:, 5:].mean(axis=(1, 2)) - colour[:, :5].mean(axis=(1, 2))
+            valid &= ((base - neck > 46) & (beside - lid > 32) & (below - neck > 18)
+                      & (middle - body > 8) & (body - neck > 5) & (base - middle > 6)
+                      & (boundary > 10))
+            anchor = neck
+            profile = np.float32([-.1, 0, .35, .72, 1, .58, .48])
+        else:
+            valid &= ((base - body > 50) & (beside - lid > 35) & (below - body > 20)
+                      & (middle - body > .12 * (base - body)) & (neck < body + 22)
+                      & (base - middle > .18 * (base - body)))
+            anchor = body
+            profile = np.float32([-.1, -.1, 0, .35, 1, 1, .48])
+        if not valid.any():
+            return None
+        # Only score surviving poses. Most frames contain no plausible cup.
+        light = light[valid]
+        contrast = (base - anchor)[valid]
+        target = anchor[valid, None] + contrast[:, None] * profile
+        error = np.abs(light - target[:, :, None]).mean(axis=(1, 2))
+        score = error / contrast
+        score[light[:, :5].std(axis=2).mean(axis=1) >= 21] = np.inf
+        best = np.argmin(score)
+        if score[best] > (.20 if end_on else .22):
+            return None
+        corners = coords[valid, -4:][best]
+        x, y = np.maximum(0, corners.min(axis=0).round()).astype(int)
+        right, bottom = np.minimum((640, 480), corners.max(axis=0).round()).astype(int)
+        return ThermosBox(int(x), int(y), int(right - x), int(bottom - y))
+
+
 class CupVision:
+    CLASS_IDS = (39, 40, 41)
+    FULL_CONF = .18
+    LOCAL_CONF = .12
+    LOCAL_INTERVAL = .30
+    IDLE_INTERVAL = .9
+    # Check tilted thermoses on either side before exact quarter turns.
+    LOCAL_ANGLES = (0, 260, 100, 270, 90)
+
     def __init__(self):
         self.model = None
         self.retry = 0
+        self.last_local = None
+        self.local_count = None
+        self.last_candidate = None
+        self.local_angle = 0
+        self.pattern = None
+        self.pattern_hit = False
+        self.pattern_retry = 0
 
-    def boxes(self, now, frame, people, nn):
-        if now < self.retry or len(people) != 1:
+    @staticmethod
+    def _mouth_roi(geom, angle):
+        nx, mouth_y, width = geom
+        if angle in (260, 100):
+            # A stable 4:3 crop leaves room for the base beyond the gripping hand.
+            w = min(640, round(1.6 * width / 64) * 64)
+            h = w * 3 // 4
+            x = round((nx - (.68 if angle == 260 else .32) * w) / 8) * 8
+            y = round((mouth_y - h / 2) / 8) * 8
+            return max(0, min(640 - w, x)), max(0, min(480 - h, y)), w, h
+        if angle:
+            # Include the bottle body on the side opposite its rim.
+            w = min(640, round(1.6 * width / 16) * 16)
+            h = min(480, round(width / 16) * 16)
+            cx = nx + (-.16 if angle == 270 else .16) * width
+            x = max(0, min(640 - w, round(cx - w / 2)))
+            y = max(0, min(480 - h, round(mouth_y - .12 * width - h / 2)))
+            return x, y, w, h
+        # Near-4:3 crops (e.g. 373x279) can fail in MaixPy letterboxing.
+        # Shift at the image boundary instead of truncating the aspect ratio.
+        w = min(640, round(1.6 * width / 8) * 8)
+        h = w * 3 // 4
+        x = max(0, min(640 - w, int(nx - w / 2)))
+        y = max(0, min(480 - h, int(mouth_y - h / 2)))
+        return x, y, w, h
+
+    def _detect(self, image, conf):
+        objects = self.model.detect(image, conf_th=conf)
+        return [(o.x, o.y, o.w, o.h) for o in objects
+                if o.class_id in self.CLASS_IDS and o.w > 0 and o.h > 0]
+
+    def _local_boxes(self, frame, geom, angle):
+        x, y, w, h = self._mouth_roi(geom, angle)
+        region = frame.crop(x, y, w, h)
+        if angle:
+            region = region.rotate(angle)
+        boxes = self._detect(region, self.LOCAL_CONF)
+        # MaixPy rotates counterclockwise. Undo the turn before translating.
+        if angle == 270:
+            return [(x + v, y + h - u - bw, bh, bw) for u, v, bw, bh in boxes]
+        if angle == 90:
+            return [(x + w - v - bh, y + u, bh, bw) for u, v, bw, bh in boxes]
+        if angle and boxes:
+            # MaixPy expands the canvas on a tilt. Invert the rotation about
+            # its actual centre and bound the four corners in the source crop.
+            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            mapped = []
+            for u, v, bw, bh in boxes:
+                du = u + bw / 2 - region.width() / 2
+                dv = v + bh / 2 - region.height() / 2
+                cx, cy = w / 2 + c * du - s * dv, h / 2 + s * du + c * dv
+                dx = (abs(c) * bw + abs(s) * bh) / 2
+                dy = (abs(s) * bw + abs(c) * bh) / 2
+                left, top = max(0, round(cx - dx)), max(0, round(cy - dy))
+                right, bottom = min(w, round(cx + dx)), min(h, round(cy + dy))
+                if right > left and bottom > top:
+                    mapped.append((x + left, y + top, right - left, bottom - top))
+            return mapped
+        return [(x + u, y + v, bw, bh) for u, v, bw, bh in boxes]
+
+    def boxes(self, now, frame, people, nn, rgb=None):
+        self.local_count = None
+        self.pattern_hit = False
+        if len(people) != 1:
+            return []
+        pts = people[0].points
+        geom = DrinkDetector.mouth_geometry(pts)
+        if geom and rgb is not None and now >= self.pattern_retry:
+            try:
+                if self.pattern is None:
+                    self.pattern = ThermosPattern()
+                box = self.pattern.match(rgb, geom)
+                if box and DrinkDetector.contact_box(pts, [box]):
+                    self.pattern_hit = True
+                    self.last_candidate = now
+                    return [box]
+            except Exception as exc:
+                self.pattern_retry = now + 5
+                print('Thermos pattern unavailable:', str(exc)[:120], flush=True)
+        if now < self.retry:
             return []
         try:
             if self.model is None:
                 try:
-                    self.model = nn.YOLO11(model='/root/models/yolo11s.mud', dual_buff=False)
-                except Exception:
                     self.model = nn.YOLO11(model='/root/models/yolo11n.mud', dual_buff=False)
-            objects = self.model.detect(frame, conf_th=.18)
-            return [(o.x, o.y, o.w, o.h) for o in objects if o.class_id in (39, 40, 41)]
+                except Exception:
+                    self.model = nn.YOLO11(model='/root/models/yolo11s.mud', dual_buff=False)
+            full = self._detect(frame, self.FULL_CONF)
         except Exception as exc:
             self.retry = now + 30
             print('Cup detector unavailable:', str(exc)[:120], flush=True)
             return []
 
+        if full and DrinkDetector.contact_box(pts, full):
+            self.last_candidate = now
+            return full
+        if frame is None or not geom:
+            return full
+        mx, my, width = geom
+        raised = any(0 < pts[i] < 640 and abs(pts[i] - mx) < .8 * width
+                     and 0 < pts[i+1] < min(480, my + .6 * width) for i in (18, 20))
+        recent = self.last_candidate is not None and now - self.last_candidate <= 1.1
+        interval = self.LOCAL_INTERVAL if recent or raised else self.IDLE_INTERVAL
+        if self.last_local is not None and now - self.last_local < interval:
+            return full
+
+        # At most one extra inference per frame. Keep the successful view
+        # during a sip so it can accumulate independent confirmations.
+        self.last_local = now
+        try:
+            mapped = self._local_boxes(frame, geom, self.local_angle)
+        except Exception as exc:
+            print('Cup local check failed:', self.local_angle, str(exc)[:120], flush=True)
+            mapped = []
+            recent = False
+        else:
+            self.local_count = len(mapped)
+            if DrinkDetector.contact_box(pts, mapped):
+                self.last_candidate = now
+                return full + mapped
+        if not recent and hasattr(frame, 'rotate'):
+            angles = self.LOCAL_ANGLES
+            self.local_angle = angles[(angles.index(self.local_angle) + 1) % len(angles)]
+        return full + mapped
+
 
 class DrinkDetector:
-    """Track mouth contact directly. A tall bottle can leave both wrists low."""
+    """Track mouth contact directly, including horizontal and wrist-occluded vessels."""
     def __init__(self, hold=.65, cooldown=30):
         self.hold, self.cooldown = hold, cooldown
         self.ready_at = 0
@@ -182,28 +429,49 @@ class DrinkDetector:
         self.status = ''
 
     @staticmethod
-    def contact_box(pts, vessels):
-        if len(pts) < 22 or not all(0 < pts[j] < 640 and 0 < pts[j+1] < 480 for j in (0,10,12)):
-            return False
-        width = abs(pts[10]-pts[12])
+    def mouth_geometry(pts):
+        if len(pts) < 22 or not all(
+                0 < pts[j] < 640 and 0 < pts[j + 1] < 480 for j in (0, 10, 12)):
+            return None
+        width = abs(pts[10] - pts[12])
         if width < 80:
+            return None
+        return pts[0], pts[1] + .17 * width, width
+
+    @staticmethod
+    def contact_box(pts, vessels):
+        geom = DrinkDetector.mouth_geometry(pts)
+        if not geom:
             return False
-        mouth = pts[0], pts[1]+.17*width
-        for x,y,w,h in vessels:
-            if not .30*width <= max(w,h) <= 1.9*width or min(w,h) < .12*width:
+        mx, my, width = geom
+        for box in vessels:
+            x, y, w, h = box
+            if not .30 * width <= max(w, h) <= 1.9 * width or min(w, h) < .12 * width:
                 continue
-            # The rim should reach the mouth, not just be on the desk below.
-            if not (mouth[0]-.20*width <= x+w and x <= mouth[0]+.20*width
-                    and mouth[1]-.48*width <= y <= mouth[1]+.16*width
-                    and y+h >= mouth[1]):
+            if not (mx - .20 * width <= x + w and x <= mx + .20 * width
+                    and my - .48 * width <= y <= my + .16 * width
+                    and y + h >= my):
                 continue
-            for i in (18,20):
-                wx, wy = pts[i:i+2]
-                if (0 < wx < 640 and 0 < wy < 480 and wy > pts[1]+.28*width
-                        and abs(wx-pts[0]) <= .95*width
-                        and x-.20*width <= wx <= x+w+.20*width
-                        and y-.15*width <= wy <= y+h+.53*width):
+            # The template already checks the rim location and the distinct
+            # bottle profile. A hidden/lowered wrist must not veto this match.
+            if isinstance(box, ThermosBox):
+                return box
+            horizontal = w >= 1.15 * h
+            wrist_visible = False
+            for i in (18, 20):
+                wx, wy = pts[i:i + 2]
+                if not (0 < wx < 640 and 0 < wy < 480):
+                    continue
+                wrist_visible = True
+                if ((horizontal or wy > pts[1] + .28 * width)
+                        and abs(wx - pts[0]) <= .95 * width
+                        and x - .20 * width <= wx <= x + w + .20 * width
+                        and y - .15 * width <= wy <= y + h + (.72 if horizontal else .53) * width):
                     return x, y, w, h
+            # With both wrists hidden, require a large vessel over the mouth.
+            if (not wrist_visible and max(w, h) >= .45 * width
+                    and x <= mx <= x + w and y <= my <= y + h):
+                return x, y, w, h
         return False
 
     @staticmethod
@@ -461,27 +729,40 @@ class Agenda:
         with self.lock:
             if name == 'desk_read' and data == {}:
                 notes = recent_notes(self.path)
-                return dict(message='最近的备忘（从新到旧）' + ' / '.join(
+                return dict(message='最近的备忘录（从新到旧）' + ' / '.join(
                     '%s [编号 %s]' % (describe_note(n), n['id']) for n in reversed(notes))
-                            if notes else '没有备忘')
+                            if notes else '没有备忘录')
             if name == 'desk_note_done' and isinstance(data, dict) and set(data) == {'id'}:
                 try:
                     note, notes = done_note(self.path, data['id'])
                 except ValueError as exc:
                     return dict(error=str(exc))
                 except OSError:
-                    return dict(error='备忘保存失败')
+                    return dict(error='备忘录保存失败')
                 if note is None:
-                    return dict(error='没有这条备忘')
+                    return dict(error='没有这条备忘录')
                 self.notes = notes
                 return dict(message='已完成：' + note['text'])
+            if name == 'desk_note_delete' and isinstance(data, dict) and set(data) == {'id'}:
+                try:
+                    note, notes = delete_note(self.path, data['id'])
+                except ValueError as exc:
+                    return dict(error=str(exc))
+                except OSError:
+                    return dict(error='删除备忘录失败')
+                if note is None:
+                    return dict(error='没有这条备忘录')
+                self.notes = notes
+                if self.latest == note['text']:
+                    self.latest = ''
+                return dict(message='已删除：' + note['text'], id=note['id'])
             if name == 'desk_snooze':
                 if not isinstance(data, dict) or set(data) != {'id', 'minutes'}:
-                    return dict(error='需要备忘编号和延后分钟数')
+                    return dict(error='需要备忘录编号和延后分钟数')
                 ident = data['id']
                 minutes = data['minutes']
                 if not isinstance(ident, str) or not ident:
-                    return dict(error='需要备忘编号')
+                    return dict(error='需要备忘录编号')
                 if type(minutes) not in (int, float) or not 1 <= minutes <= 240:
                     return dict(error='延后时间需为 1 到 240 分钟')
                 if float(minutes) != int(minutes):
@@ -492,9 +773,9 @@ class Agenda:
                 except ValueError as exc:
                     return dict(error=str(exc))
                 except OSError:
-                    return dict(error='备忘保存失败')
+                    return dict(error='备忘录保存失败')
                 if note is None:
-                    return dict(error='没有可延后的备忘')
+                    return dict(error='没有可延后的备忘录')
                 self.notes = notes
                 return dict(message='已延后 %d 分钟：%s' % (minutes, note['text']), id=note['id'])
             if name == 'desk_settings':
@@ -586,7 +867,7 @@ class Agenda:
             if (name != 'desk_note' or not isinstance(data, dict) or
                     not set(data) <= {'task', 'remind_at', 'repeat', 'early_minutes', 'kind'} or
                     'task' not in data):
-                return dict(error='需要一条备忘内容')
+                return dict(error='需要一条备忘录内容')
             task = data['task']
             repeat = data.get('repeat', 'none')
             early = data.get('early_minutes', 0)
@@ -607,7 +888,7 @@ class Agenda:
                 if kind == 'timer' or is_timer_request(task_text, kind):
                     if seconds is not None:
                         return self._create_timer(seconds, timer_label(task_text))
-                    return dict(error='这是倒计时或定时提醒请求：请调用 desk_timer，把用户说的时长填入 minutes 或 seconds，提醒内容填入 label；如果用户没说时间，请先追问具体时间，不要保存成没有闹钟的备忘')
+                    return dict(error='这是倒计时或定时提醒请求：请调用 desk_timer，把用户说的时长填入 minutes 或 seconds，提醒内容填入 label；如果用户没说时间，请先追问具体时间，不要保存成没有闹钟的备忘录')
                 try:
                     parsed_time = parse_reminder_time(task_text)
                 except ValueError:
@@ -615,14 +896,14 @@ class Agenda:
                 if parsed_time:
                     remind_at = parsed_time
                 elif any(verb in task_text for verb in REMIND_VERBS):
-                    return dict(error='这看起来是定时提醒请求：请调用 desk_timer 并填写时长（minutes/seconds）和 label；如果用户没说时间，请先追问具体时间，不要保存成没有闹钟的备忘')
+                    return dict(error='这看起来是定时提醒请求：请调用 desk_timer 并填写时长（minutes/seconds）和 label；如果用户没说时间，请先追问具体时间，不要保存成没有闹钟的备忘录')
             try:
                 note, new = add_note(self.path, task, remind_at,
                                      kind=kind, repeat=repeat, early_minutes=early)
             except ValueError as exc:
                 return dict(error=str(exc))
             except OSError:
-                return dict(error='备忘保存失败')
+                return dict(error='备忘录保存失败')
             self.notes = new
             self.latest = note['text']
             if note.get('remind_at'):
@@ -635,7 +916,7 @@ class Agenda:
                         note['repeat'], note['repeat'])
                     message += '，%s重复' % label
                 return dict(message=message)
-            return dict(message='已保存备忘：%s' % note['text'])
+            return dict(message='已保存备忘录：%s' % note['text'])
 
     def _create_timer(self, total, label):
         label = label.strip() if isinstance(label, str) else ''
@@ -645,7 +926,7 @@ class Agenda:
         except ValueError as exc:
             return dict(error=str(exc))
         except OSError:
-            return dict(error='备忘保存失败')
+            return dict(error='备忘录保存失败')
         self.notes = new
         minutes, seconds = divmod(total, 60)
         span = ('%d分钟' % minutes if minutes else '') + ('%g秒' % seconds if seconds else '')
@@ -662,9 +943,9 @@ class Agenda:
             return '到活动时间了，起来走走吧'
         return ''
 
-    def memo_due(self, now_epoch, timers_only=False):
+    def memo_due(self, now_epoch):
         with self.lock:
-            hits, notes = due_notes(self.path, now_epoch, timers_only=timers_only)
+            hits, notes = due_notes(self.path, now_epoch)
             self.notes = notes
             return hits
 

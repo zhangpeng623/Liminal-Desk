@@ -1,0 +1,291 @@
+.amy-titlebar,
+.amy-sidebar {
+  --amy-hover: #edf0f3;
+  --amy-active: #e9edf0;
+  --amy-muted: #858b92;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  color: #41464b;
+  font-size: 16px;
+  line-height: 1.4;
+  user-select: none;
+}
+
+:is(.amy-titlebar, .amy-sidebar) button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 110ms, color 110ms;
+}
+
+:is(.amy-titlebar, .amy-sidebar) button:focus-visible {
+  outline: 2px solid #88b1eb;
+  outline-offset: -2px;
+}
+
+:is(.amy-titlebar, .amy-sidebar) svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  stroke-width: 1.65;
+}
+
+.amy-titlebar {
+  align-items: center;
+  padding-left: 5px;
+  color: var(--amy-muted);
+  -webkit-app-region: drag;
+}
+
+.amy-titlebar button {
+  -webkit-app-region: no-drag;
+}
+
+.amy-titlebar > button {
+  border-radius: 7px;
+  height: 30px;
+  margin: 0 3px;
+}
+
+.amy-titlebar .amy-title-control {
+  width: 32px;
+}
+
+.amy-titlebar .amy-menu {
+  padding: 0 11px;
+}
+
+.amy-titlebar button:disabled {
+  opacity: .42;
+  cursor: default;
+}
+
+.amy-titlebar button:hover:not(:disabled) {
+  background-color: #e6e9ed;
+  color: #22262b;
+}
+
+.amy-window-actions {
+  margin-left: 8px;
+  height: 100%;
+  display: flex;
+  align-items: stretch;
+  color: #202428;
+}
+
+.amy-window-actions button { width: 55px; }
+.amy-window-actions svg { stroke-width: 2; }
+.amy-window-actions button:nth-child(2) svg { width: 13px; height: 13px; }
+.amy-window-actions button:last-child:hover:not(:disabled) {
+  color: #fff;
+  background-color: #c42b1c;
+}
+
+.amy-sidebar {
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.amy-brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  height: 56px;
+  padding: 0 23px 0 17px;
+}
+
+.amy-brand {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -.03em;
+}
+
+.amy-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  flex: none;
+  color: var(--amy-muted);
+}
+
+.amy-icon:hover,
+.amy-row-actions button:hover {
+  background-color: #e1e5e9;
+  color: #1e2429;
+}
+
+.amy-search {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  background-color: #fff;
+  box-shadow: 0 0 0 1px #d7dce2;
+  border-radius: 10px;
+  padding: 0 3px 0 10px;
+  align-items: center;
+  color: var(--amy-muted);
+  gap: 9px;
+}
+
+.amy-sidebar input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+  color: #25282c;
+  font-size: 15px;
+  user-select: text;
+}
+
+.amy-nav,
+.amy-thread-list {
+  padding: 0 21px 0 8px;
+}
+
+.amy-nav { flex: none; margin-top: 8px; }
+
+.amy-sidebar .amy-link,
+.amy-sidebar .amy-user,
+.amy-sidebar .amy-thread-title {
+  justify-content: flex-start;
+  text-align: left;
+  width: 100%;
+  gap: 11px;
+  padding: 0 10px;
+  height: 37px;
+}
+
+.amy-link,
+.amy-thread,
+.amy-user { border-radius: 10px; }
+
+.amy-link:hover,
+.amy-thread:hover,
+.amy-user:hover { background-color: var(--amy-hover); }
+
+.amy-link[aria-current],
+.amy-thread[data-selected] {
+  color: #1c2125;
+  background-color: var(--amy-active);
+}
+
+.amy-threads-label {
+  flex: none;
+  padding: 25px 17px 10px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--amy-muted);
+}
+
+.amy-thread-list {
+  min-height: 0;
+  flex: 1;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.amy-thread-list:hover { scrollbar-color: #dde1e5 transparent; }
+
+.amy-empty {
+  padding: 7px 10px;
+  font-size: 14px;
+  color: var(--amy-muted);
+}
+
+.amy-thread {
+  position: relative;
+  display: flex;
+  align-items: center;
+  transition: background-color 110ms;
+}
+
+.amy-sidebar .amy-thread-title {
+  flex: 1;
+  min-width: 0;
+  border-radius: inherit;
+}
+
+.amy-thread-title span {
+  white-space: nowrap;
+  overflow: hidden;
+  max-width: 100%;
+  mask-image: linear-gradient(to left, transparent, black 21px);
+  padding-right: 21px;
+}
+
+.amy-options {
+  position: absolute;
+  right: 4px;
+  opacity: 0;
+  background-color: inherit;
+}
+
+.amy-thread:is(:hover, :focus-within) .amy-options { opacity: 1; }
+.amy-thread:is(:hover, :focus-within) .amy-thread-title { padding-right: 34px; }
+
+.amy-row-actions,
+.amy-row-actions form {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+
+.amy-row-actions {
+  position: absolute;
+  inset: 0;
+  padding: 0 4px 0 9px;
+  background: white;
+  border: 1px solid #dfe3e8;
+  border-radius: inherit;
+  gap: 4px;
+  font-size: 14px;
+}
+
+.amy-row-actions button {
+  height: 29px;
+  padding: 0 6px;
+  gap: 5px;
+  border-radius: 6px;
+}
+
+.amy-row-actions button:last-child { margin-left: auto; }
+.amy-row-actions button.amy-danger { color: #b63230; }
+.amy-row-actions svg { height: 15px; width: 15px; }
+
+.amy-sidebar .amy-user {
+  flex: none;
+  margin: 8px 10px 8px 8px;
+  width: calc(100% - 18px);
+  height: 39px;
+  color: var(--amy-muted);
+  gap: 8px;
+}
+
+.amy-user svg {
+  margin-left: auto;
+  width: 20px;
+  height: 20px;
+}
+
+.amy-avatar {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  background: #efad22;
+  color: white;
+  font-size: 12px;
+  border-radius: 50%;
+}
+
+@media (max-width: 900px) {
+  .amy-titlebar .amy-menu { padding: 0 7px; }
+  .amy-nav, .amy-thread-list { padding-right: 10px; }
+  .amy-brand-row { padding-right: 12px; }
+}

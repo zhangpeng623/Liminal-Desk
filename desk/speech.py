@@ -1,13 +1,15 @@
-"""Online speech synthesis (MAP VoxCPM2) with local cache and chime fallback."""
+"""Online speech synthesis with a fixed-phrase cache and transient private audio."""
 import math
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 from array import array
+from contextlib import ExitStack
 from pathlib import Path
 
 try:
@@ -28,7 +30,8 @@ PRECACHE = (WAKE_REPLY, '你好，我是艾米，你的办公助手。',
             '摄像头已打开，请坐直，正在校准坐姿', '检测到机位变化，请坐直，正在重新校准',
             '校准完成，已恢复坐姿监测', '休息一下，喝口水吧', '到活动时间了，起来走走吧', '注意坐姿，试着坐直、放松肩膀',
             '今天有雨，出门记得带伞', '天气偏冷，注意添衣',
-            '时间到了', '该喝水了', '注意坐姿', '备忘时间到了', '电脑已连接', '有新的提醒', '休息一下')
+            '时间到了', '该喝水了', '注意坐姿', '备忘录时间到了', '电脑已连接', '有新的提醒', '休息一下',
+            '倒计时到了', '会议提醒，请查看备忘录')
 _lock = threading.Lock()
 _synth_lock = threading.Lock()
 
@@ -135,6 +138,9 @@ def _cached(output):
 
 
 def synthesize(text, folder=None, runtime=None, reference=None):
+    """Only fixed application phrases are eligible for persistent storage."""
+    if text not in PRECACHE:
+        return None
     folder = Path(folder or VOICE_DIR)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     key = cache_key(text) if reference is None else hashlib.sha256(
@@ -147,21 +153,47 @@ def synthesize(text, folder=None, runtime=None, reference=None):
         cached = _cached(output)
         if cached is not None:
             return cached
-        temporary = output.with_suffix('.tmp.wav')
-        try:
-            _synthesize(text, temporary, runtime, reference=reference)
-            try:
-                trim_wav(temporary)
-            except (OSError, ValueError, struct.error):
-                pass
-            os.replace(temporary, output)
-            return output
-        except Exception:
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
+        return _render(text, output, runtime, reference)
+
+
+def _render(text, output, runtime, reference=None):
+    temporary = output.with_suffix('.tmp.wav')
+    try:
+        _synthesize(text, temporary, runtime, reference=reference)
+        if temporary.stat().st_size <= 44:
             return None
+        try:
+            trim_wav(temporary)
+        except (OSError, ValueError, struct.error):
+            pass
+        os.replace(temporary, output)
+        return output
+    except Exception:
+        return None
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def clear_dynamic_cache(folder=None):
+    """Explicitly remove older versions' dynamic audio, preserving fixed prompts."""
+    folder = Path(folder or VOICE_DIR)
+    if not folder.is_dir() or folder.is_symlink():
+        return 0
+    voices = ['default'] + [v.name for v in FEMALE_VOICES]
+    fixed = {hashlib.sha256((text + '|' + name).encode('utf8')).hexdigest()[:32]
+             for name in voices for text in PRECACHE}
+    deleted = 0
+    with _synth_lock:
+        for path in folder.glob('*.wav'):
+            match = re.fullmatch(r'([0-9a-f]{32})(?:\.tmp)?(?:\.trim)?\.wav', path.name)
+            if (match and match[1] not in fixed and not path.is_symlink()
+                    and path.is_file()):
+                path.unlink()
+                deleted += 1
+    return deleted
 
 
 def wake_audio(original):
@@ -202,7 +234,15 @@ def play_wav(path, volume=14):
         mixer.restore(saved)
 
 
-def _call_synth(synth, text, folder, runtime):
+def _call_synth(stack, synth, text, folder, runtime):
+    if synth is None:
+        if text in PRECACHE:
+            return synthesize(text, folder=folder, runtime=runtime)
+        # Never consult the old persistent cache for dynamic text. Remove both
+        # the WAV and any partial/trim files even if playback raises.
+        temporary = stack.enter_context(tempfile.TemporaryDirectory())
+        with _synth_lock:
+            return _render(text, Path(temporary) / 'announcement.wav', runtime)
     try:
         return synth(text, folder=folder, runtime=runtime)
     except TypeError:
@@ -212,16 +252,15 @@ def _call_synth(synth, text, folder, runtime):
 def speak(text, volume=14, silent=False, folder=None, runtime=None, synth=None, play=None, fallback=None):
     if silent or not isinstance(text, str) or not text.strip():
         return False
-    synth = synth or synthesize
     play = play or play_wav
-    with _lock:
-        wav = _call_synth(synth, text, folder, runtime)
+    with _lock, ExitStack() as stack:
+        wav = _call_synth(stack, synth, text, folder, runtime)
         if wav and text == WAKE_REPLY:
             wav = wake_audio(wav)
         if not wav:
             if not isinstance(fallback, str) or not fallback.strip():
                 return False
-            wav = _call_synth(synth, fallback, folder, runtime)
+            wav = _call_synth(stack, synth, fallback, folder, runtime)
             if not wav:
                 return False
         return bool(play(wav, volume))
